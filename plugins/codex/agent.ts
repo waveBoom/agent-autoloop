@@ -21,6 +21,9 @@ export default {
     // As config, because `codex exec resume` takes no -s.
     "-c",
     `sandbox_mode="${SANDBOX[turn.access]}"`,
+    ...(turn.access === "edit" && turn.writableRoots
+      ? ["-c", `sandbox_workspace_write.writable_roots=${JSON.stringify(turn.writableRoots)}`]
+      : []),
     "-c",
     'approval_policy="never"',
     ...(turn.resume ? [turn.resume] : []),

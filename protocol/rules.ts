@@ -3,6 +3,8 @@
 // message saying where: at start it stops the hub, later it leaves the old rules running and the owner is told.
 import { nextRun, parseCron } from "../kernel/cron.ts";
 import { SCHEDULE, type Rule, type Rules } from "../kernel/rules.ts";
+import { posix } from "node:path";
+import { parseEvent } from "./validate.ts";
 
 export class RulesError extends Error {
   readonly issues: string[];
@@ -32,6 +34,14 @@ const isId: Check = (value) => typeof value === "string" && ID.test(value);
 const isCount: Check = (value) => Number.isInteger(value) && (value as number) > 0;
 const isTypes: Check = (value) => isSomeWords(value) && (value as string[]).every((type) => TYPE_PATTERN.test(type));
 const isCron: Check = (value) => typeof value === "string" && parseCron(value) !== null;
+const isRepositoryPath: Check = (value) =>
+  typeof value === "string" && /^(?:\/|~\/)/.test(value) && !/[\x00-\x1f\x7f]/.test(value);
+const isBranch: Check = (value) =>
+  typeof value === "string" &&
+  !/[\x00-\x20\x7f]/.test(value) &&
+  /^(?![-/])(?!@$)(?!.*(?:\.\.|@\{|\/\/))(?!.*[./]$)(?!.*(?:^|\/)\.)(?!.*\.lock(?:\/|$))[^\x00-\x20\x7f~^:?*\[\\]+$/.test(
+    value,
+  );
 
 function isKeyOf(table: object): Check {
   return (value) => typeof value === "string" && value in table;
@@ -78,6 +88,13 @@ function checkRule(issues: string[], rules: Rules, rule: Rule, names: Set<string
     ["parallel", isCount, "要是正整数", true],
     ["tell", (value) => TELLS.includes(value as string), `只能是 ${TELLS.join("、")}`, true],
     ["emits", isObject, "要是一个对象", true],
+    ["repositories", isObject, "要是仓库名称到配置的对象", true],
+    ["issueWorktrees", isObject, "要是事项到工作区配置的对象", true],
+    ["prepareWorktrees", (value) => typeof value === "boolean", "要是 true 或 false", true],
+    ["aliases", isSomeWords, "要是非空的别名列表", true],
+    ["keywords", isSomeWords, "要是非空的关键词列表", true],
+    ["planApproval", (value) => typeof value === "boolean", "要是 true 或 false", true],
+    ["resumeOn", isTypes, "要是事件类型的列表，可以用 x.* 或 *", true],
   ]);
   if (isObject(when) && "source" in when) {
     checkFields(issues, `${where}的 when `, when, [
@@ -91,6 +108,69 @@ function checkRule(issues: string[], rules: Rules, rule: Rule, names: Set<string
     checkFields(issues, `${where}的 when `, when, [["cron", isCron, "不是有效的 cron"]]);
   }
   if (!isObject(rule)) return;
+  if (rule.prepareWorktrees === true && (!rule.planApproval || !Object.keys(rule.repositories ?? {}).length))
+    issues.push(`${where}的 prepareWorktrees 要开启 planApproval 并登记 repositories`);
+  if (isObject(rule.issueWorktrees)) {
+    if (!isObject(when) || !("source" in when) || !isCount(rule.parallel))
+      issues.push(`${where}的 issueWorktrees 要配置事件触发和 parallel`);
+    for (const [subject, bindings] of Object.entries(rule.issueWorktrees)) {
+      const issueWhere = `${where}的 issueWorktrees.${subject}`;
+      try {
+        if (!subject || subject.trim() !== subject) throw new Error();
+        parseEvent({ id: "binding", type: "task.created", subject });
+      } catch {
+        issues.push(`${issueWhere} 要使用有效且非空的 subject`);
+      }
+      if (!isObject(bindings) || !Object.keys(bindings).length) {
+        issues.push(`${issueWhere} 要列出至少一个仓库的工作区`);
+        continue;
+      }
+      for (const [alias, binding] of Object.entries(bindings)) {
+        const bindingWhere = `${issueWhere}.${alias}`;
+        const repo =
+          rule.repositories && Object.hasOwn(rule.repositories, alias) ? rule.repositories[alias] : undefined;
+        if (!repo) issues.push(`${bindingWhere} 要引用规则已登记的仓库`);
+        checkFields(issues, bindingWhere, binding, [
+          [
+            "path",
+            (value) =>
+              typeof value === "string" &&
+              value.startsWith("/") &&
+              !value.endsWith("/") &&
+              posix.normalize(value) === value &&
+              isRepositoryPath(value),
+            "要是规范的绝对目录",
+          ],
+          ["branch", (value) => isBranch(value) && value !== repo?.baseBranch, "要是不同于基线的任务分支名"],
+          [
+            "baseCommit",
+            (value) => typeof value === "string" && /^(?:[0-9a-f]{40}|[0-9a-f]{64})$(?![\s\S])/.test(value),
+            "要是完整的小写基线提交号",
+          ],
+        ]);
+      }
+    }
+  }
+  if (rule.resumeOn !== undefined && (!isObject(when) || !("source" in when) || !isCount(rule.parallel))) {
+    issues.push(`${where}的 resumeOn 要配置事件触发和 parallel，按 subject 隔离事项`);
+  }
+  if (rule.planApproval === true) {
+    const agent = rules.agents[rule.to];
+    if (agent?.use !== "codex" || agent.access === "full")
+      issues.push(`${where}的 planApproval 要用 read 或 edit 权限的 codex 插件`);
+    if (!isObject(when) || !("source" in when) || !isCount(rule.parallel))
+      issues.push(`${where}的 planApproval 要配置事件触发和 parallel，按 subject 隔离事项`);
+  }
+  if (isObject(rule.repositories)) {
+    for (const [id, repository] of Object.entries(rule.repositories)) {
+      const repositoryWhere = `${where}的 repositories.${id}`;
+      if (!ID.test(id) || id.trim() !== id) issues.push(`${repositoryWhere} 的仓库名称${ID_WORDS}，以小写字母开头`);
+      checkFields(issues, repositoryWhere, repository, [
+        ["path", isRepositoryPath, "要是以 / 或 ~/ 开头且不含控制字符的本机路径"],
+        ["baseBranch", isBranch, "要是有效的分支名"],
+      ]);
+    }
+  }
   // A plain command needs no words: a script that polls something is an agent too.
   if (!rule.skill && !rule.prompt && rules.agents[rule.to]?.use !== "command") {
     issues.push(`${where}的 skill 和 prompt 至少写一个`);
@@ -144,7 +224,11 @@ export function parseRules(json: string, now: number, timezone: string): Rules {
       ["name", isText, NOT_EMPTY],
       ["answerers", isWords, "要是文字的列表", true],
       ["links", (value) => typeof value === "boolean", "要是 true 或 false", true],
+      ["planApprovals", (value) => typeof value === "boolean", "要是 true 或 false", true],
     ]);
+    if (channel?.planApprovals === true && !isSomeWords(channel.answerers)) {
+      issues.push(`通道 ${id} 启用方案审批时必须列出 answerers`);
+    }
   }
   for (const [id, agent] of Object.entries(rules.agents)) {
     if (!ID.test(id)) issues.push(`Agent 的编号${ID_WORDS}：${id}`);
@@ -164,7 +248,28 @@ export function parseRules(json: string, now: number, timezone: string): Rules {
   for (const rule of rules.rules) checkRule(issues, rules, rule, names, now);
   if (issues.length) throw new RulesError(issues);
   const limits = new Map<string, number | undefined>();
-  for (const { group, parallel } of rules.rules) {
+  const aliases = new Set<string>();
+  const worktreePaths = new Set<string>();
+  const worktreeBranches = new Set<string>();
+  for (const rule of rules.rules) {
+    const worker = rules.agents[rule.to].worker;
+    for (const bindings of Object.values(rule.issueWorktrees ?? {})) {
+      for (const [alias, binding] of Object.entries(bindings)) {
+        const key = JSON.stringify([worker, binding.path]);
+        const branch = JSON.stringify([worker, rule.repositories![alias].path, binding.branch]);
+        if (worktreePaths.has(key) || worktreeBranches.has(branch))
+          issues.push(`规则「${rule.name}」的 worktree 路径或分支重复登记：${binding.path}`);
+        worktreePaths.add(key);
+        worktreeBranches.add(branch);
+      }
+    }
+  }
+  for (const { group, parallel, name, aliases: ruleAliases } of rules.rules) {
+    for (const alias of ruleAliases ?? []) {
+      const key = alias.trim().toLowerCase();
+      if (aliases.has(key)) issues.push(`规则「${name}」的别名「${alias}」重复`);
+      aliases.add(key);
+    }
     if (limits.has(group) && limits.get(group) !== parallel) issues.push(`组「${group}」里的规则 parallel 要一致`);
     limits.set(group, parallel);
   }

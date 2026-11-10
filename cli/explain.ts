@@ -21,7 +21,15 @@ function details(rule: Rule, rules: Rules, now: number) {
   if (rule.tell !== "needed") parts.push(`通知 ${rule.tell}`);
   if (rule.skill) parts.push("有 Skill");
   if (rule.prompt) parts.push("有 Prompt");
+  if (rule.aliases) parts.push(`别名 ${rule.aliases.join("、")}`);
+  if (rule.keywords) parts.push(`关键词 ${rule.keywords.join("、")}`);
+  if (rule.planApproval) parts.push("开发前需本人确认方案");
+  if (rule.resumeOn) parts.push(`续接会话 ${rule.resumeOn.join("、")}`);
+  if (rule.issueWorktrees) parts.push(`已登记 ${Object.keys(rule.issueWorktrees).length} 个事项的工作区`);
   if (rule.emits) parts.push(`可发 ${rule.emits.source} ${rule.emits.types.join("、")}`);
+  for (const [name, repository] of Object.entries(rule.repositories ?? {})) {
+    parts.push(`仓库 ${name}：${repository.path}（基线 ${repository.baseBranch}）`);
+  }
   return parts.join(" · ");
 }
 

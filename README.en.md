@@ -98,6 +98,8 @@ External events work the same way once the source is connected. To hand new GitH
 
 Changes take effect within seconds of saving. Run `agent-autoloop check` to validate, `agent-autoloop rules explain` to see the rules in effect and their next runs, and `agent-autoloop emit <type> --dry-run` to preview who an event would go to (it doesn't contact the hub or write to the log). If you make a mistake, or the file is deleted or can't be read, the hub keeps running the previous valid rules and sends you a card about it.
 
+A rule can optionally declare local code repositories and base branches in `repositories`, while keeping `cwd` in a separate workflow directory for project memory. The declaration reaches the agent but does not create branches or worktrees, or grant filesystem permissions. See the [repository declaration contract](docs/protocol.md#规则的仓库声明).
+
 ### How agents talk back to the hub
 
 The hub asks only one thing of an agent: **put your result in your final message**. When the job is done, a one-line conclusion is enough. To ask you something, the agent appends an `agent-autoloop` block:

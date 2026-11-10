@@ -2,6 +2,8 @@
 
 先读 [docs/protocol.md](docs/protocol.md) 和 [架构图](docs/architecture.svg)：它们说明最终实现。
 
+本地工作流改造按 [初版设计](docs/local-workflow-design.md) 续接，先核对其中已实现与待实现状态。
+
 ## 原则
 
 - **内核只收、只分、只派、只记。** `kernel/` 不主动连接任何东西，不知道任何产品的名字。`tests/purity.test.ts` 守着这几条。新的产品、新的连接方式都是外面的插件。

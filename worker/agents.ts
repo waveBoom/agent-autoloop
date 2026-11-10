@@ -22,6 +22,7 @@ export type Turn = {
   command?: string[];
   contextFile: string;
   folder: string;
+  writableRoots?: string[];
 };
 export type Reading = {
   text?: string;

@@ -17,6 +17,9 @@ export type Card = {
   answer: string | null;
   result: string | null;
   link: string | null;
+  planApproval?: true;
+  sourceLink?: string;
+  sourceTitle?: string;
 };
 export type ChannelContext = {
   hub: Pick<Hub, "nextCard" | "delivered" | "failed" | "answer">;

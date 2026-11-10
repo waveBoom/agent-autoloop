@@ -32,6 +32,8 @@ const HELP = `Agent 自动化中台
   agent-autoloop doctor                  查哪里没配好
   agent-autoloop check                   检查 rules.json
   agent-autoloop rules explain           按本机 rules.json 说明生效的规则、Agent、通道和下次定时
+  agent-autoloop octo collect [--issue 编号或链接] [--config 文件] [--dry-run]
+                                    采集 Octo Issue；指定编号时跳过历史基线
   agent-autoloop emit <类型> [--dry-run] [--subject x] [--summary x] [--detail x] [--link x] [--id x] [--key 来源密钥]
                                     发一条事件；--dry-run 只预演会派给谁，不连接中台
   agent-autoloop tell <编号> [--task 定时任务名]
@@ -384,9 +386,11 @@ async function answer(args: string[]) {
   console.log(
     !done.changed
       ? "这张卡片已经处理过了，这次没有改动。"
-      : done.state === "closed"
-        ? "结案了。"
-        : "收到，Agent 接着干。",
+      : done.notificationQueued
+        ? "已确认提测，Hub 正在处理通知。"
+        : done.state === "closed"
+          ? "结案了。"
+          : "收到，Agent 接着干。",
   );
 }
 
@@ -631,6 +635,7 @@ async function askAtTerminal(question: string) {
 
 const [command, ...args] = process.argv.slice(2);
 const commands: Record<string, () => unknown> = {
+  octo: async () => (await import("./octo.ts")).octoCommand(args),
   mcp: async () => (await import("./mcp.ts")).mcp(),
   add: () => addPlugin(args),
   init: () => init(args),

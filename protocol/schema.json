@@ -74,6 +74,13 @@
           "minItems": 2,
           "maxItems": 5
         },
+        "repositories": {
+          "type": "array",
+          "items": { "type": "string", "pattern": "^[a-z][a-z0-9-]{0,99}$(?![\\s\\S])" },
+          "minItems": 1,
+          "maxItems": 20,
+          "uniqueItems": true
+        },
         "recommend": {
           "type": "integer",
           "minimum": 0,
@@ -251,6 +258,15 @@
         "usage": {
           "$ref": "#/$defs/usage"
         },
+        "testBranchesPushed": {
+          "type": "array",
+          "minItems": 1,
+          "maxItems": 20,
+          "items": {
+            "type": "string",
+            "pattern": "^[A-Za-z0-9][A-Za-z0-9._/-]{0,149}$"
+          }
+        },
         "ask": {
           "type": "array",
           "items": {
@@ -426,6 +442,40 @@
             "prompt": {
               "type": "string"
             },
+            "planApproval": { "type": "boolean" },
+            "prepareWorktrees": { "type": "boolean" },
+            "repositories": {
+              "type": "object",
+              "additionalProperties": {
+                "type": "object",
+                "properties": {
+                  "path": {
+                    "type": "string",
+                    "pattern": "^(?:/|~/)[^\\u0000-\\u001f\\u007f]*$(?![\\s\\S])"
+                  },
+                  "baseBranch": {
+                    "type": "string",
+                    "pattern": "^(?![-/])(?!@$)(?!.*(?:\\.\\.|@\\{|//))(?!.*[./]$)(?!.*(?:^|/)\\.)(?!.*\\.lock(?:/|$))[^\\u0000-\\u0020\\u007f~^:?*\\[\\\\]+$(?![\\s\\S])"
+                  }
+                },
+                "required": ["path", "baseBranch"],
+                "additionalProperties": false
+              }
+            },
+            "worktrees": {
+              "type": "object",
+              "additionalProperties": {
+                "type": "object",
+                "properties": {
+                  "path": { "type": "string" },
+                  "branch": { "type": "string" },
+                  "baseRef": { "type": "string" },
+                  "baseCommit": { "type": "string", "pattern": "^(?:[0-9a-f]{40}|[0-9a-f]{64})$(?![\\s\\S])" }
+                },
+                "required": ["path", "branch", "baseCommit"],
+                "additionalProperties": false
+              }
+            },
             "emits": {
               "type": "object",
               "properties": {
@@ -505,6 +555,9 @@
                 "$ref": "#/$defs/context-timer"
               }
             },
+            "approvedPlan": { "type": "string" },
+            "approvedRepositories": { "type": "array", "items": { "type": "string" } },
+            "issueSubject": { "type": "string" },
             "waiting": {
               "type": "array",
               "items": {
@@ -595,6 +648,15 @@
         },
         "link": {
           "type": ["string", "null"]
+        },
+        "planApproval": {
+          "const": true
+        },
+        "sourceLink": {
+          "type": "string"
+        },
+        "sourceTitle": {
+          "type": "string"
         }
       },
       "required": [

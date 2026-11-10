@@ -1,9 +1,14 @@
-import type { Rule } from "../kernel/rules.ts";
+import type { Rule, Worktree } from "../kernel/rules.ts";
 export type Job = {
   run: number;
   token: string;
   attempt: number;
-  rule: Pick<Rule, "name" | "cwd" | "skill" | "prompt" | "emits">;
+  rule: Pick<
+    Rule,
+    "name" | "cwd" | "skill" | "prompt" | "emits" | "repositories" | "planApproval" | "prepareWorktrees"
+  > & {
+    worktrees?: Record<string, Worktree>;
+  };
   agent: {
     id: string;
     name: string;
@@ -17,6 +22,9 @@ export type Job = {
   session: string | null;
   askFirst: string[];
   context: {
+    approvedPlan?: string;
+    approvedRepositories?: string[];
+    issueSubject?: string;
     events: {
       id: string;
       source: string;

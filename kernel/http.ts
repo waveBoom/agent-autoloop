@@ -17,6 +17,7 @@ export type Services = {
   wait(until: number, signal: AbortSignal): Promise<void>;
   stream(after: number, signal: AbortSignal, key: string): ReadableStream;
   adapt(source: string, headers: Headers, body: string): Promise<unknown[]>;
+  notifyApprovedTest?(issue: string, stageAt: string): void;
 };
 
 const MAX_BODY = 1024 * 1024;
@@ -183,7 +184,14 @@ async function cardAction(call: Call, id: number, action: string) {
   }
   if (action === "answer") {
     const who = channel ? { by: given?.by, ref: given?.ref, channel } : { by: "本人" };
-    return json(act(call, "answer", id, { choice: given?.choice, text: given?.text, ...who }));
+    const { notifyIssue, notifyStageAt, ...result } = act(call, "answer", id, {
+      choice: given?.choice,
+      text: given?.text,
+      ...who,
+    });
+    if (!notifyIssue || !call.services.notifyApprovedTest) return json(result);
+    call.services.notifyApprovedTest(notifyIssue, notifyStageAt);
+    return json({ ...result, notificationQueued: true });
   }
   if (!Number.isInteger(given?.version)) throw new InputError("要说明是哪个版本");
   const ref = typeof given.ref === "string" ? given.ref : null;
@@ -232,6 +240,10 @@ async function route(call: Call): Promise<Response> {
     return json(act(call, "ingest", requireKey(call, "source"), await readJson(request)));
   }
   if (method === "POST" && path === "/v1/tell") return tell(call);
+  if (method === "POST" && path === "/v1/issues/disposition") {
+    requireKey(call, "owner");
+    return json(act(call, "issueDisposition", await readJson(request)));
+  }
   if (method === "GET" && path === "/v1/work") return work(call);
   const [, runPart, action] = /^\/v1\/runs\/([1-9][0-9]*)\/(started|result|cancel|why)$/.exec(path) ?? [];
   const runId = Number(runPart);

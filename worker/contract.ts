@@ -3,6 +3,7 @@
 // all checked at the door. What people wrote stays in the context file, marked as data. Everything else an Agent wants
 // of the hub it writes in a receipt, so it needs no tool, no key and no connection to the hub at all.
 import { InputError } from "../kernel/errors.ts";
+import { PLAN_KEY, PLAN_OPTIONS } from "../kernel/rules.ts";
 import type { Job } from "../protocol/job.ts";
 import { parseResult, type Result } from "../protocol/validate.ts";
 
@@ -28,6 +29,19 @@ export function promptFor(job: Job, contextFile: string) {
     ...(happened.length ? happened : ["- 定时到了"]),
     "",
     [rule.skill ? `加载 Skill ${rule.skill}。` : "", rule.prompt ?? ""].join("").trim(),
+    ...(rule.repositories && Object.keys(rule.repositories).length
+      ? [
+          `本轮可信规则声明的仓库：${JSON.stringify(rule.repositories)}`,
+          "path 是接单电脑上的仓库路径，baseBranch 是声明的开发基线；工作目录仍以本轮 cwd 为准。" +
+            "声明仓库不代表获得额外写权限，也不要求切换分支、创建 worktree 或直接修改原仓库；操作前读取目标仓库适用的规则。",
+        ]
+      : []),
+    ...(rule.worktrees
+      ? [
+          `本 Issue 已登记并核验的工作区：${JSON.stringify(rule.worktrees)}`,
+          "涉及代码时进入对应的任务 worktree，沿用登记分支和基线。工作流目录仍用于读取项目规则。登记不扩大权限。",
+        ]
+      : []),
     "",
     `这一轮的资料在 ${contextFile}：events 是事件的详情，answers 是人对你之前的问题的回答，` +
       "timers 是这一轮到期的复查，waiting 是这件事还没到期的复查，open 是同一组还没收尾的卡片，" +
@@ -37,6 +51,20 @@ export function promptFor(job: Job, contextFile: string) {
       ? ["这一轮是来接着做回答过的决定（answers）：先读它的 about，核实当前事实，再接着做。"]
       : []),
     ...(context.timers.length ? ["这一轮有到期的复查（timers）：读它的 about，到原处核实。"] : []),
+    ...(rule.planApproval
+      ? context.approvedPlan
+        ? ["本轮已收到本人确认。只按资料文件中 approvedPlan 的方案和范围执行，扩大范围前重新提交方案。"]
+        : [
+            "本轮只读。先按项目规范判断是编码开发还是问题排查。禁止修改代码、创建分支或 worktree，以及使用工具产生其他写入。",
+            "先读事件正文与补充资料，再按项目规则只读检查配置仓库的主分支基线和相关代码。问题排查先核实证据；只有确需改代码时才提交开发方案。",
+            "排查需要查日志时加载 es-log 技能，按服务与时间范围做只读查询并脱敏；查数据库时加载 monitor-db-readonly 技能，只用已配置的只读连接。缺环境或权限时说明缺口，不自行切换目标或写数据。",
+            "需要开发或修复时，方案卡写 Issue 编号、业务流程、拟改文件和具体改动。每个拟改文件写仓库相对路径、函数或 SQL 查询名（能核实时附行号）及该处的改法。只读过但不修改的文件不列为改动项。只有会改变审批范围的影响或操作边界才额外注明。调研证据、实施细节和验收清单留在任务记录中。缺关键资料时先说明缺口，不提交空泛方案。将待审批的范围写入 ask.text，" +
+              `ask.key 填 ${PLAN_KEY}，ask.options 填 ${JSON.stringify(PLAN_OPTIONS)}，提交后结束本轮等待确认。`,
+            ...(rule.prepareWorktrees
+              ? ["方案卡 ask.repositories 必须列出本轮需要操作的仓库别名，确认后由接单程序准备工作区。"]
+              : []),
+          ]
+      : []),
     "",
     "怎么结束这一轮：",
     `- 这些事要先征求决定：${askFirst.join("、")}。其余能自己处理的直接做完。定过的事不要再问。`,
@@ -44,6 +72,11 @@ export function promptFor(job: Job, contextFile: string) {
     "- 只有本人才能恢复的连接、登录或身份验证等阻塞：保留已完成的业务和未验收项，第一行写“待你处理：”加具体原因，" +
       "用 ask 说明需要本人做什么、恢复后怎么继续；about 写清只接着做剩余步骤，不重做已完成的业务。不把未验收说成已通过。",
     "- 同一阻塞已有 open 卡片时不重复提问；不用 later 定时重试，waiting 里同一阻塞已有的复查用 later 的 cancel 取消。",
+    "- 面向人的提问和通知先写对应 Issue 编号和现象，再写已查到什么、还缺什么、请对方在哪里补哪些材料。能在原 Issue 评论补齐时，明确写出要补的内容，避免只写“恢复权限”或“连接浏览器”。",
+    "- 先用资料文件中已采集的 Issue 正文、评论和本人决定推进。确需重新读取 Octo 时，用已配置的 octo-cli 只读查询，不要求连接浏览器。若 CLI 不可用或权限不足，说明具体缺项；已有资料足够时继续，不要求本人重复补充。",
+    "- Worker 的 Octo CLI 技能：先读 octo-shared（/Users/bobo/.agents/skills/octo-shared/SKILL.md），查 Issue、评论或任务附件元数据时再读 octo-loop（/Users/bobo/.agents/skills/octo-loop/SKILL.md）。技能说明不授予 Octo 写入权限。",
+    "- 业务需求澄清由需求方在原 Issue 补充；执行环境恢复、权限和审批由负责人处理。两类事项分开记录，不用同一张负责人提问卡请对方代补业务材料。",
+    "- 结果通知单列一行“下一步：”。要人操作时写明谁做、在哪做、补什么；无需操作时直接写明。不要把本轮执行范围之外的检查写成用户待办。",
     "- 等自己的改动检查、合并或发布不算没跑成；等不到结果就用 later 约好下次核实。",
     "",
     "最后一条消息的第一行写结论（只进记录，不发给人）：",

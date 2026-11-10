@@ -55,6 +55,25 @@ export function hubClient(url: string, key: string) {
     state: (before?: number) => call("GET", before === undefined ? "/v1/state" : `/v1/state?before=${before}`),
     cancel: (run: number) => call("POST", `/v1/runs/${run}/cancel`, { body: {} }),
     resolve: (card: number, reason: string) => call("POST", `/v1/cards/${card}/resolve`, { body: { reason } }),
+    issueDisposition: (body: {
+      rule: string;
+      subject: string;
+      action:
+        | "testing"
+        | "close"
+        | "delivered"
+        | "coded"
+        | "deployed"
+        | "test-notified"
+        | "manual-test-notified"
+        | "released";
+      reason?: string;
+      card?: number;
+      version?: string;
+      environment?: string;
+      receipt?: string;
+      expectedStageAt?: string | null;
+    }) => call("POST", "/v1/issues/disposition", { body }),
   };
 }
 export type Hub = ReturnType<typeof hubClient>;

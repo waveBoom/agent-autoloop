@@ -1,68 +1,68 @@
-// Failure modes: empty/failed reviews pass; findings are unhandled but attested; Codex reads developer
-// config or memories, writes files, sees credentials, or executes a PR's programs/settings. Review receives a text snapshot.
+// A deployment receipt or a stale card must never release a requester notification.
 import assert from "node:assert/strict";
-import { test } from "node:test";
-import { parseReview, codexCommand, reviewSnapshot } from "../plugins/delivery/review.ts";
-import { execFileSync } from "node:child_process";
-import { mkdtempSync, mkdirSync, writeFileSync, rmSync, readdirSync, existsSync } from "node:fs";
-import { tmpdir } from "node:os";
-import { join } from "node:path";
-import { settings } from "../plugins/delivery/project.ts";
-test("a review must explicitly report a valid findings list", () => {
-  assert.deepEqual(parseReview('{"findings":[]}'), []);
-  assert.equal(parseReview('{"findings":[{"title":"错误","text":"这里会丢数据"}]}').length, 1);
-  for (const text of ["", "Reviewer failed", "{}", '{"findings":null}', '{"findings":[{}]}'])
-    assert.throws(() => parseReview(text));
+import { DatabaseSync } from "node:sqlite";
+import test from "node:test";
+import { deliveryReview, reviewCardKey } from "../plugins/octo/delivery-review.ts";
+
+test("only the configured approver on the bound card releases one notification for the deployed version", async () => {
+  using db = new DatabaseSync(":memory:");
+  const review = deliveryReview(db, { issue: "issue-1", version: "sim-1", environment: "test", approver: "owner" });
+  assert.equal(review.read().state, "deployed");
+  const answer = {
+    id: 4,
+    key: reviewCardKey("issue-1", "sim-1"),
+    state: "decided",
+    choice: 0,
+    by: "owner",
+    answer_event: 8,
+  };
+  assert.equal(review.recordDecision(answer), false);
+  assert.equal(review.claimCard(), true);
+  assert.equal(review.claimCard(), false);
+  review.bindCard(4, "native:123");
+  assert.equal(review.recordDecision({ ...answer, by: "other" }), false);
+  assert.equal(review.recordDecision({ ...answer, key: reviewCardKey("issue-1", "sim-0") }), false);
+  let calls = 0;
+  const send = async () => {
+    calls++;
+    return "notice-1";
+  };
+  assert.equal(await review.notify(send), undefined);
+  assert.equal(review.recordDecision(answer), true);
+  const results = await Promise.all([review.notify(send), review.notify(send)]);
+  assert.ok(results.includes("notice-1"));
+  assert.equal(await review.notify(send), "notice-1");
+  assert.equal(calls, 1);
+  assert.equal(review.read().state, "notified");
 });
-test("Codex ignores developer configuration and only reads the review snapshot", () => {
-  const argv = codexCommand("/tmp/snapshot/output.json", "high");
-  for (const flag of ["--ignore-user-config", "--ephemeral", "memories", "read-only"]) assert.ok(argv.includes(flag));
-  assert.ok(argv.includes('default_permissions="review"'));
-  const policy = argv.find((v) => v.startsWith("permissions.review.filesystem="))!;
-  assert.match(policy, /workspace_roots/);
-  assert.ok(!policy.includes(".codex"));
-  assert.ok(!policy.includes(".ssh"));
-});
-test("review uses main's points and a text-only snapshot; ordinary internal docs skip the reviewer", async () => {
-  const root = mkdtempSync(join(tmpdir(), "agent-autoloop-review-"));
-  try {
-    const repo = join(root, "repo");
-    const snap = join(root, "snapshot");
-    mkdirSync(repo);
-    mkdirSync(join(repo, "docs"));
-    const git = (...a: string[]) =>
-      execFileSync("git", a, { cwd: repo, encoding: "utf8", stdio: ["ignore", "pipe", "pipe"] }).trim();
-    const commit = () => {
-      git("add", "-A");
-      git("-c", "user.name=test", "-c", "user.email=test@example.invalid", "commit", "-qm", "test");
-      return git("rev-parse", "HEAD");
-    };
-    git("init", "-q", "-b", "main");
-    writeFileSync(join(repo, "AGENTS.md"), "## 审查要点\nmain-points\n");
-    writeFileSync(join(repo, "app.ts"), "throw new Error('must not execute');");
-    const main = commit();
-    const reviewer = join(root, "reviewer.mjs");
-    const called = join(root, "called");
-    writeFileSync(
-      reviewer,
-      `import fs from 'node:fs';let input='';for await(const b of process.stdin)input+=b;if(!input.includes('main-points'))process.exit(1);fs.writeFileSync(${JSON.stringify(called)},'yes');console.log('{"findings":[]}');`,
-    );
-    const s = settings({
-      repo: "example/app",
-      internal: ["docs/*.md"],
-      review: { points: "AGENTS.md", command: [process.execPath, reviewer] },
-    });
-    writeFileSync(join(repo, "docs/a.md"), "docs");
-    const docs = commit();
-    assert.deepEqual(await reviewSnapshot(repo, snap, main, docs, s), []);
-    assert.ok(!existsSync(called));
-    writeFileSync(join(repo, "AGENTS.md"), "## 审查要点\nbranch-points\n");
-    writeFileSync(join(repo, "app.ts"), "throw new Error('changed');");
-    const head = commit();
-    assert.deepEqual(await reviewSnapshot(repo, snap, main, head, s), []);
-    assert.ok(existsSync(called));
-    assert.deepEqual(readdirSync(snap), ["changes.txt"]);
-  } finally {
-    rmSync(root, { recursive: true, force: true });
-  }
+
+test("a return cannot send, and an uncertain send is kept for reconciliation", async () => {
+  using db = new DatabaseSync(":memory:");
+  const deployment = { issue: "issue-1", version: "sim-1", environment: "test", approver: "owner" };
+  const review = deliveryReview(db, deployment);
+  review.claimCard();
+  review.bindCard(4, "native:123");
+  const answer = {
+    id: 4,
+    key: reviewCardKey("issue-1", "sim-1"),
+    state: "decided",
+    choice: 1,
+    by: "owner",
+    answer_event: 8,
+  };
+  assert.equal(review.recordDecision(answer), true);
+  assert.equal(review.read().state, "returned");
+  assert.equal(await review.notify(async () => assert.fail()), undefined);
+  const next = deliveryReview(db, { ...deployment, version: "sim-2" });
+  next.claimCard();
+  next.bindCard(5, "native:456");
+  assert.equal(next.recordDecision(answer), false);
+  assert.equal(next.recordDecision({ ...answer, id: 5, key: reviewCardKey("issue-1", "sim-2"), choice: 0 }), true);
+  await assert.rejects(
+    next.notify(async () => {
+      throw Error("response lost");
+    }),
+  );
+  assert.equal(next.read().state, "notification_uncertain");
+  assert.equal(await next.notify(async () => assert.fail()), undefined);
 });

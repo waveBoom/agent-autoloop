@@ -1,5 +1,7 @@
 # 协议
 
+本地工作流的约定、实施范围和待实现项见[初版设计](local-workflow-design.md)。
+
 整个系统是一个循环，三个口子。
 
 ```
@@ -66,7 +68,92 @@
 
 排队和等待重试的任务在领取时一起采用最新的 Agent、目录、提示词和权限；换了 Agent 就不带旧 Agent 的会话。已经领取的任务保留领取时的 Job 配置和接单程序，重复 claim、心跳、停止和重启恢复都不随规则更新换人。事件已经归属的事项不重新拆分或合并；回执中的事件许可和通知方式仍按提交时的规则核验。
 
+### 开发方案确认
+
+事件规则可选设置 `"planApproval": true`。启用时须配置 `parallel`，每个 Issue 使用稳定且非空的 `subject`。Agent 使用 `codex` 插件和 `read` 或 `edit` 权限。旧规则省略此项即可沿用原行为。
+
+启动时先以只读权限派活。要编码或修复时，通过 `ask` 卡片提交完整方案、修改范围与验收方法，使用 `key: "development-plan"` 和固定选项 `["确认方案和范围", "退回修改"]`。本人审核卡片后用 `agent-autoloop answer <卡片编号> 1` 确认，选项 2 表示退回。开发方案卡的 `planApproval` 为 `true`。只有显式设置 `planApprovals: true` 并列出 `answerers` 的通道可以代交方案审批，仍要核对操作者和原消息编号。回答链接不具备这项权限。
+
+点击确认时，如果规则版本已变更、已有更新方案或出现更新的任务事件，中台返回 409「方案已过期，请查看最新方案」。旧卡保持原状态，不记录回答或派活。
+
+有效确认事件唤醒同一事项。领取时再次检查方案有效性。只含这条有效确认的续办轮次才使用 Agent 配置的权限，已确认的卡片正文放在资料文件的 `approvedPlan`。如果确认后、领取前出现新输入或规则变化，或确认与其他事件一起排队，则仍以只读派活。审批限于该方案和对应的续办轮次，后续普通事件重新进入只读阶段。写入范围继续由本机权限和项目规范约束。
+
+`done` 是一轮执行的结果。提交方案并等待本人时，该轮可以是 `done`，卡片仍是 `open`。答复后卡片变为 `decided` 并派发新一轮，续办轮次正常结束后更新卡片。本地任务的验收与外部 Issue 的关闭是另外的业务动作。
+
+### 采集端选规则
+
+事件规则可配置 `aliases` 和 `keywords`，都是非空字符串数组。采集端可调用 `protocol/route.ts` 的 `routeCandidates(rules, title, alias?)`。有显式别名时只匹配别名，忽略大小写和首尾空白，别名在整份配置里必须唯一。未指定别名时按标题匹配字面关键词，英文标识按边界匹配，例如 `monitor` 不匹配 `monitor-tv`。
+
+函数返回候选规则名。无匹配或有多个候选时，由提交人明确选择。采集端确认归属后按所选规则的来源和类型提交事件，并为后续评论复用归属。Hub 的事件路由仍按来源和类型匹配。可用 `rules explain` 查看配置。
+
+### 规则的仓库声明
+
+每条规则可选填 `repositories`，按仓库别名登记本机代码位置和开发基线。`cwd` 仍是必填的工作目录，可以指向仓库外的工作流项目目录；不同规则各自配置仓库，不增加顶层项目配置。
+
+```json
+{
+  "name": "TVM 任务",
+  "when": { "source": "local", "types": ["task.created", "task.comment"] },
+  "to": "codex",
+  "cwd": "/Users/example/loop-projects/loop-tvm",
+  "repositories": {
+    "web": { "path": "/Users/example/code/tvm-web", "baseBranch": "main" },
+    "api": { "path": "~/code/tvm-api", "baseBranch": "main" }
+  },
+  "prompt": "按项目约定处理任务及补充内容。",
+  "parallel": 3
+}
+```
+
+`local` 来源和 `codex` Agent 须先登记。仓库别名使用小写字母开头，后续可含小写字母、数字和连字符；每项只接受必填的 `path` 和 `baseBranch`。路径须以 `/` 或 `~/` 开头且不含控制字符，`~` 指执行该任务的 Worker 用户；基线使用合法分支名，支持 `release/next` 这样的名称。校验只检查配置格式，不访问磁盘、Git 或网络，也不证明目录或分支存在。
+
+这是可选、向后兼容的配置扩展：未填写时不添加该字段，空对象表示未声明仓库。新的 Hub 会把它作为 `Job.rule.repositories` 的可选字段传给 Worker；新 Worker 将其作为可信规则说明加入提示词，旧 Worker 可以忽略它。旧 Hub 不支持此配置字段，配置它之前应更新 Hub；需要提示词包含仓库声明时也应更新 Worker。已领取任务沿用领取时的仓库配置，排队任务领取时使用最新规则。事件正文不能提供或覆盖 `repositories`。
+
+仓库声明保持 `cwd` 与 Agent 权限的独立配置，不执行 Git 操作。操作前读取目标仓库的规则。沙箱外的仓库不会因声明而获得写权限。`rules explain` 可查看仓库声明。
+
+### 登记已有 Issue worktree
+
+在已有的事件规则内配置 `issueWorktrees`。键是与事件完全一致的 `subject`，值按 `repositories` 的别名登记，规则须设置 `parallel`。以下是配置片段：
+
+```json
+"issueWorktrees": {
+  "loop:workspace-42:issue-123": {
+    "web": {
+      "path": "/absolute/path/to/issue-123/web",
+      "branch": "task/issue-123",
+      "baseCommit": "0123456789abcdef0123456789abcdef01234567"
+    }
+  }
+}
+```
+
+填写已有的任务 worktree 的实际绝对根路径、当前任务分支和从主分支准备时记录的完整提交号。配置拒绝同一 Worker 的重复路径、同一仓库的重复任务分支，以及把基线分支登记为任务分支。Job 只带当前事项的 `rule.worktrees`，领取时沿用规则版本持久化与恢复机制。修改绑定后，普通评论不沿用原绑定的会话。
+
+Worker 启动 Agent 前只读核对 worktree 归属、唯一任务分支及提交关系。登记的基线提交必须同时属于本地 `refs/heads/<baseBranch>` 与 worktree 当前提交的历史。校验失败时按任务失败处理，不回退到原 checkout。登记不执行拉取、切分支或建 worktree，也不增加写入权限。
+
+开发和 Bug 排查都按项目约定从明确的主分支提交建立任务分支。准备时先核对并更新主分支基线，建分支命令须显式传入该提交。禁止在原 checkout 用当前 HEAD 隐式创建任务分支。
+
+### 自动准备 Issue 工作区
+
+规则设置 `prepareWorktrees: true` 时须开启 `planApproval` 并登记 `repositories`。方案回执的 `ask.repositories` 列出本次需要的仓库别名。中台拒绝未知仓库，并将名单和拉取主分支的操作展示在本人确认卡。只有本轮方案有效且 Agent 权限为 `edit`，Worker 才准备工作区。
+
+Worker 从 `subject` 解析 Issue ID，支持 `issue-123` 或 `loop:workspace:issue-123`，也支持 Loop task 的字母、数字、连字符编号。首次准备生成 `fea_issue{id}_YYYYMMDD`，日期按北京时间。后续仓库沿用原分支名。若 Issue 已有手工登记，则复用其一致的分支名。
+
+对于配置了 origin 的仓库，获批后拉取 `baseBranch` 对应的远端跟踪引用，再把明确的提交号传给 `git worktree add`。无远端的仓库使用已配置的本地主分支引用。若仓库配置了其他远端却没有 origin，则交回确认。登记保存实际基线引用，不移动原 checkout 或本地主分支。
+
+Worker 在自己的 `worker/worktrees/` 保存准备记录，先记录仓库路径、分支、基线与目标 worktree，再创建工作区。重试核对并复用已有工作区。运行在同一 Worker 的后续只读轮次也能读取已有登记。编辑轮次只把本轮获批仓库的 worktree 添加为额外可写目录。记录随 Worker 本机存储保留，换 Worker 需要另行安排迁移。
+
+### 普通事件续接会话
+
+事件规则可配置 `"resumeOn": ["task.comment"]`，指定哪些事件可以触发跨轮续接。需要配置 `parallel` 并传入稳定且非空的 `subject`。卡片回答、复查和重试已经携带的会话优先。没有填写 `resumeOn` 的规则沿用原行为。
+
+中台首次派发时，若本轮所有事件都来自该规则的来源并匹配 `resumeOn`，就按规则与事项查找最近结束的轮次。只有该轮正常结束且保存了会话、规则来源、Agent、接单程序、执行插件、配置命令、工作目录和仓库配置一致时，才复用该会话。最近的历史轮次若已取消或状态不确定，则开新会话。选择结果写入领取事实，重复领取和日志恢复使用已选择的会话。
+
+会话续接仍使用原有 Job.session 字段。新一轮按本轮输入判断方案确认和权限，原会话的批准不延伸到普通评论。
+
 ## 来源：把世界变成事件
+
+独立 Octo Loop 采集器用 `POST /v1/events` 接入，部署与采集范围见[Octo 采集说明](octo-collector.md)。
 
 ```
 POST /v1/events                    Authorization: Bearer <来源的密钥>
@@ -230,6 +317,8 @@ POST /v1/runs/12/cancel     {}
 ```
 
 `agent-autoloop status`、`answer`、`resolve`、`stop` 就是这几个请求。`/v1/state` 一次给最近 60 轮，`?before=<nextBefore>` 翻更早的。
+
+本人状态中的轮次提供用于归组的 `subject`。卡片提供 `subject` 和提问轮次 `runId`，供独立客户端关联事项和历史轮次。卡片无提问轮次时 `runId` 为 null。老客户端可以忽略这些字段。
 
 `/v1/state` 的 `spending.today`、`spending.week` 独立于分页，按规则时区的今天和过去 7 × 24 小时的完成时间汇总。每项含 `rounds`、`tokens`、`cost`、`missingTokens`、`missingCost`，后两项是没报对应用量的轮数；从未开始就取消的轮次不计入。旧请求和响应字段保持不变，旧客户端可以忽略新增字段；新版 `status` 需要中台一起更新，不再逐页读取历史来算费用。
 

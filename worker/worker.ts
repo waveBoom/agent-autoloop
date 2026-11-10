@@ -27,6 +27,8 @@ import { addUsage, type Notice, type Result } from "../protocol/validate.ts";
 import { adapterFor, type Adapter, type Reading, type Turn, type Usage } from "./agents.ts";
 import { promptFor, readMessage, repairPrompt, resultFrom } from "./contract.ts";
 import { forgetOldUsage, loadUsage, saveUsage, usageDelta } from "./usage.ts";
+import { checkWorktrees, pushedTestBranches } from "./worktrees.ts";
+import { prepareIssueWorktrees } from "./prepare-worktrees.ts";
 
 const RUNS = path.join(HOME, "worker", "runs");
 const NOTHING: Usage = { input: 0, output: 0, cached: 0, cost: 0 };
@@ -205,6 +207,17 @@ export function createWorker({
 
   /** Starts a turn of the agent: a process that outlives this one, leaving its output and exit code in files. */
   function launch(entry: Entry, adapter: Adapter, prompt: string) {
+    const { rule, agent } = entry.job;
+    const cwd = rule.cwd.replace(/^~(?=\/)/, homedir());
+    if (!existsSync(cwd)) throw new Error(`在 ${cwd} 启动不了：这个目录不存在`);
+    if (rule.prepareWorktrees && agent.access === "edit" && (!rule.planApproval || !entry.job.context.approvedPlan))
+      throw new Error("开发工作区需要本人确认方案");
+    if (entry.turn === 0 && rule.prepareWorktrees) {
+      const worktrees = prepareIssueWorktrees(entry.job, path.join(HOME, "worker", "worktrees"), now());
+      if (worktrees) rule.worktrees = worktrees;
+      prompt = entry.prompt = promptFor(entry.job, path.join(entry.dir, "context.json"));
+    }
+    checkWorktrees(rule);
     entry.turn += 1;
     entry.launchedAt = now();
     entry.usageBaseline = entry.resume ? loadUsage(entry.job.agent.use, entry.resume) : undefined;
@@ -213,8 +226,14 @@ export function createWorker({
     delete entry.stopping;
     delete entry.why;
     save(entry);
-    const { rule, agent } = entry.job;
-    const cwd = rule.cwd.replace(/^~(?=\/)/, homedir());
+    const writableRoots =
+      rule.prepareWorktrees && agent.access === "edit"
+        ? (entry.job.context.approvedRepositories ?? []).map((alias) => {
+            const binding = rule.worktrees?.[alias];
+            if (!binding) throw new Error(`获批仓库「${alias}」缺少工作区`);
+            return binding.path;
+          })
+        : undefined;
     const turn: Turn = {
       prompt,
       session: entry.session,
@@ -226,8 +245,8 @@ export function createWorker({
       command: agent.command,
       contextFile: path.join(entry.dir, "context.json"),
       folder: entry.dir,
+      ...(writableRoots && { writableRoots }),
     };
-    if (!existsSync(cwd)) throw new Error(`在 ${cwd} 启动不了：这个目录不存在`);
     const argv = adapter.command(turn);
     const { out, err, exit, command } = files(entry);
     // Login shells don't agree on how a command reads its arguments (fish has no $0 or $@), so the command waits in a
@@ -262,6 +281,15 @@ export function createWorker({
   }
 
   function endWith(entry: Entry, result: Result) {
+    if (result.outcome === "done" && entry.job.context.approvedPlan) {
+      try {
+        const branches = pushedTestBranches(entry.job.rule);
+        if (branches.length && branches.length <= 20 && branches.every((branch) => branch.length <= 150))
+          result.testBranchesPushed = branches;
+      } catch {
+        log(`run ${entry.run}: 未能核实远端测试分支，保留原业务阶段`);
+      }
+    }
     entry.result = result;
     save(entry);
   }

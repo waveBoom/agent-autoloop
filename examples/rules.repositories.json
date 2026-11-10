@@ -1,0 +1,71 @@
+{
+  "timezone": "Asia/Shanghai",
+  "askFirst": ["删数据", "停服", "花钱", "对外发消息", "改产品方向", "新建或轮换密钥", "修改权限"],
+  "sources": {
+    "octo-issue": {
+      "name": "Octo Issue"
+    }
+  },
+  "agents": {
+    "codex": {
+      "name": "Codex",
+      "worker": "replace-with-your-worker-name",
+      "use": "codex",
+      "access": "edit",
+      "effort": "high",
+      "timeout": 180
+    }
+  },
+  "channels": {},
+  "rules": [
+    {
+      "name": "ADM 任务",
+      "aliases": ["adm", "admonitor"],
+      "keywords": ["adm", "monitor", "广告监测", "admonitor"],
+      "when": {
+        "source": "octo-issue",
+        "types": ["task.adm.created", "task.adm.comment"]
+      },
+      "to": "codex",
+      "cwd": "/Users/bobo/loop-projects/loop-adm",
+      "repositories": {
+        "monitor": {
+          "path": "/absolute/path/to/xxxmonitor",
+          "baseBranch": "main"
+        }
+      },
+      "prompt": "先读取本条规则 cwd 指向的工作流目录下的 AGENTS.md，按需读取该目录下的 docs/agent-memory/INDEX.md。核实本轮任务及补充材料，遵守目标代码仓库的规则和用户授权。仓库声明仅提供路径与基线；不据此自动创建或切换分支、扩大权限。缺少任务工作区时先说明需要准备的内容。",
+      "group": "adm-tasks",
+      "parallel": 3,
+      "tell": "needed",
+      "resumeOn": ["task.adm.comment"]
+    },
+    {
+      "name": "TVM 任务",
+      "aliases": ["tvm", "tvmonitor"],
+      "keywords": ["tvm", "monitor-tv", "tvmonitor-api", "电视监测", "tvmonitor"],
+      "when": {
+        "source": "octo-issue",
+        "types": ["task.tvm.created", "task.tvm.comment"]
+      },
+      "to": "codex",
+      "cwd": "/Users/bobo/loop-projects/loop-tvm",
+      "repositories": {
+        "web": {
+          "path": "/absolute/path/to/tvm-web",
+          "baseBranch": "main"
+        },
+        "api": {
+          "path": "/absolute/path/to/tvm-api",
+          "baseBranch": "main"
+        }
+      },
+      "prompt": "先读取本条规则 cwd 指向的工作流目录下的 AGENTS.md，按需读取该目录下的 docs/agent-memory/INDEX.md。核实本轮任务及补充材料，确定涉及 web、api 或两者，并遵守各代码仓库的规则和用户授权。仓库声明仅提供路径与基线；不据此自动创建或切换分支、扩大权限。缺少任务工作区时先说明需要准备的内容。",
+      "group": "tvm-tasks",
+      "parallel": 3,
+      "tell": "needed",
+      "resumeOn": ["task.tvm.comment"]
+    }
+  ],
+  "elsewhere": []
+}

@@ -4,12 +4,14 @@ import { credential, digest, type Environment } from "./credentials.ts";
 import { latestBefore, nextRun, parseCron } from "./cron.ts";
 import { deadlines, MINUTE, offlineCard, OFFLINE_AFTER, RUN_LEASE, SEEN_EVERY, WORKER_FRESH } from "./due.ts";
 import { AuthError, Conflict, InputError, NotFound } from "./errors.ts";
+import { manualStatusLabels } from "./issue-progress.ts";
 import { iso, rows, type Change, type Fact, type Row, type Table, type View } from "./evolve.ts";
 import {
   agentsOf,
   cardView,
   configuration,
   eventsOf,
+  isCurrentPlan,
   jobOf,
   openInScope,
   sourceOf,
@@ -17,7 +19,17 @@ import {
   workerOf,
   workers,
 } from "./query.ts";
-import { cronOf, eventRule, SCHEDULE, typeMatches, type Rule, type Rules } from "./rules.ts";
+import {
+  cronOf,
+  eventRule,
+  PLAN_KEY,
+  PLAN_OPTIONS,
+  SCHEDULE,
+  typeMatches,
+  worktreesOf,
+  type Rule,
+  type Rules,
+} from "./rules.ts";
 import {
   addUsage,
   ANSWER_BY,
@@ -155,6 +167,46 @@ const notify = (draft: Draft, key: string, title: string, text: string, extra: R
   createCard(draft, { key, kind: "notice", title, text, ...extra });
 
 /** A queued run of this rule and subject takes the event, so what comes in while it waits is handled together. */
+const issueKey = (rule: string, subject: string) => `issue:${JSON.stringify([rule, subject])}`;
+const businessStages: Record<string, string> = {
+  ...manualStatusLabels,
+  deployed: "准备提测",
+  test_approved: "准备提测",
+};
+function manualStatusHistory(current?: Row) {
+  const history = current?.manualStatusHistory ?? [];
+  const manual = current?.manualStatus;
+  const last = history.at(-1);
+  return manual && (last?.at !== manual.at || last?.status !== manual.status) ? [...history, manual] : history;
+}
+
+function businessStage(draft: Draft, rule: string, subject: string, stage: string, detail: Row = {}) {
+  const key = issueKey(rule, subject);
+  const current = draft.view.get("config", key);
+  if (!subject?.startsWith("loop:") || current?.closed) return;
+  const label = detail.stageLabel ?? businessStages[stage];
+  const history =
+    current && current.stageLabel === label
+      ? current.history
+      : [...(current?.history ?? []).slice(-29), { label, at: draft.at }];
+  put(draft, "config", key, {
+    rule,
+    subject,
+    stage,
+    stageLabel: label,
+    stageAt: draft.at,
+    manualStatus: null,
+    ...(current?.manualStatus && { manualStatusHistory: manualStatusHistory(current) }),
+    history,
+    deployment: null,
+    reviewCard: null,
+    evidence: null,
+    ...detail,
+  });
+}
+const issueClosed = (draft: Draft, rule: Rule, subject: string) =>
+  subject && draft.view.get("config", issueKey(rule.name, subject))?.closed === true;
+
 function enqueue(draft: Draft, rule: Rule, event: number, subject: string, resume?: string | null) {
   const lane = rule.parallel ? subject : "";
   const rulesVersion = draft.view.get("config", "rules")!.version;
@@ -168,7 +220,7 @@ function enqueue(draft: Draft, rule: Rule, event: number, subject: string, resum
 }
 
 /** Keeps an event under a key of its own: one the hub makes up mustn't collide with one a source sent. */
-function recordEvent(draft: Draft, source: string, event: Row, routed: string[]): number {
+function recordEvent(draft: Draft, source: string, event: Row, routed: string[], matched?: string[]): number {
   let key = event.id;
   for (let suffix = 1; rows(draft.view, "events", { source, key }).length; suffix++) {
     key = `${event.id}:${suffix}`;
@@ -183,6 +235,7 @@ function recordEvent(draft: Draft, source: string, event: Row, routed: string[])
     link: event.link ?? "",
     hops: event.hops ?? 0,
     routed: JSON.stringify(routed),
+    ...(matched && { matched }),
     received_at: draft.at,
   }).id;
 }
@@ -190,18 +243,41 @@ function recordEvent(draft: Draft, source: string, event: Row, routed: string[])
 function ingest(draft: Draft, source: string, given: unknown) {
   const event = parseEvent(given);
   const existing = rows(draft.view, "events", { source, key: event.id })[0];
-  if (existing) return { event: existing.id, duplicate: true, routed: JSON.parse(existing.routed) };
+  if (existing) return { event: existing.id, duplicate: true, routed: existing.matched ?? JSON.parse(existing.routed) };
   const tooDeep = event.hops > MAX_HOPS;
   const takes = (rule: Rule) =>
     eventRule(rule) && rule.when.source === source && typeMatches(rule.when.types, event.type);
   const matched = tooDeep ? [] : draft.rules.rules.filter(takes);
   const routed = matched.map((rule) => rule.name);
-  const id = recordEvent(draft, source, event, routed);
+  const dispatch = matched.filter((rule) => !issueClosed(draft, rule, event.subject));
+  const id = recordEvent(
+    draft,
+    source,
+    event,
+    dispatch.map((rule) => rule.name),
+    dispatch.length !== matched.length ? routed : undefined,
+  );
   if (tooDeep) {
     const words = `同一条处理链已超过 ${MAX_HOPS} 层，后续事件已记录，没有继续派发。`;
     notify(draft, `hops:${source}:${event.id}`, "事件循环已停止", words, { once: true });
   }
-  for (const rule of matched) enqueue(draft, rule, id, event.subject);
+  for (const rule of dispatch) {
+    const key = issueKey(rule.name, event.subject);
+    if (event.type.endsWith(".comment")) {
+      const current = draft.view.get("config", key);
+      if (current?.reviewCard)
+        closeOpen(
+          draft,
+          (cardKey) => cardKey === `test-review:${key}:${current.deployment?.version}`,
+          "收到新评论，提测卡已过期",
+        );
+      if (event.subject.startsWith("loop:")) businessStage(draft, rule.name, event.subject, "accepted");
+      else if (current?.stage === "testing") put(draft, "config", key, { stage: null, stageAt: null });
+    } else if (event.type.endsWith(".created") && !draft.view.get("config", key)?.stage) {
+      businessStage(draft, rule.name, event.subject, "accepted");
+    }
+    enqueue(draft, rule, id, event.subject);
+  }
   return { event: id, duplicate: false, routed };
 }
 
@@ -212,13 +288,35 @@ function heldRun(draft: Draft, id: number, token: string, states: string[]) {
   return run;
 }
 
-function cardFromReceipt(draft: Draft, run: Row, kind: string, card: Row) {
+function cardFromReceipt(draft: Draft, run: Row, kind: string, card: Row, planApproval = false) {
   const name = card.key ?? digest(`${card.title}\n${card.text}`).slice(0, 32);
   const session = draft.view.get("runs", run.id)!.session;
   const quiet = kind === "notice" && ruleNamed(draft, run.rule)?.tell === "never";
   const origin = { source: sourceOf(draft.view, run.id), agent: run.agent, session, run: run.id };
-  const key = `thread:${run.rule}:${run.lane}:${name}`;
-  createCard(draft, { ...card, hops: hopsOf(draft, run), key, kind, quiet, ...threadOf(run), ...origin });
+  const key = planApproval ? `plan:${run.id}` : `thread:${run.rule}:${run.lane}:${name}`;
+  const sourceEvents =
+    origin.source && run.lane
+      ? rows(draft.view, "events", { source: origin.source, subject: run.lane }).filter((event) =>
+          JSON.parse(event.routed).includes(run.rule),
+        )
+      : [];
+  const sourceLink = sourceEvents.findLast((event) => event.link)?.link;
+  const sourceTitle = sourceEvents.find((event) => event.summary && event.type.endsWith(".created"))?.summary;
+  const result = createCard(draft, {
+    ...card,
+    hops: hopsOf(draft, run),
+    key,
+    kind,
+    quiet,
+    ...threadOf(run),
+    ...origin,
+    ...(planApproval && { plan_approval: true }),
+    ...(sourceLink && { source_link: sourceLink }),
+    ...(sourceTitle && { source_title: sourceTitle }),
+  });
+  const saved = draft.view.get("cards", result.card);
+  if (planApproval && saved && isCurrentPlan(draft.view, saved, run.agent, run.rules_version))
+    businessStage(draft, run.rule, run.lane, "plan_review");
 }
 
 /** Notices what has gone quiet: a worker that stopped coming, a run its worker stopped mentioning. */
@@ -253,6 +351,51 @@ function sweep(draft: Draft) {
   }
 }
 
+function followupSession(draft: Draft, run: Row): string | undefined {
+  const rule = ruleNamed(draft, run.rule);
+  if (!rule?.resumeOn || !eventRule(rule) || !run.lane || run.session || run.resume) return;
+  const events = eventsOf(draft.view, run.id);
+  if (
+    !events.length ||
+    !events.every(
+      (event) =>
+        event.source === rule.when.source &&
+        typeMatches(rule.resumeOn!, event.type) &&
+        JSON.parse(event.routed).includes(rule.name),
+    )
+  )
+    return;
+  const [previous] = rows(
+    draft.view,
+    "runs",
+    {
+      rule: run.rule,
+      lane: run.lane,
+      state: ["done", "nothing", "cancelled", "unknown"],
+    },
+    1,
+    true,
+  );
+  if (!previous?.session || !["done", "nothing"].includes(previous.state) || previous.agent !== rule.to) return;
+  const old = configuration(draft.view, previous.rules_version);
+  const oldRule = old?.rules.find((item) => item.name === rule.name);
+  const oldAgent = old?.agents[previous.agent];
+  const agent = draft.rules.agents[rule.to];
+  if (
+    !oldRule ||
+    !eventRule(oldRule) ||
+    oldRule.when.source !== rule.when.source ||
+    oldRule.cwd !== rule.cwd ||
+    JSON.stringify(oldRule.repositories) !== JSON.stringify(rule.repositories) ||
+    JSON.stringify(worktreesOf(oldRule, run.lane)) !== JSON.stringify(worktreesOf(rule, run.lane)) ||
+    oldAgent?.worker !== agent.worker ||
+    oldAgent.use !== agent.use ||
+    JSON.stringify(oldAgent.command) !== JSON.stringify(agent.command)
+  )
+    return;
+  return previous.session;
+}
+
 function claimNext(draft: Draft, worker: string, claim: string) {
   const agents = agentsOf(draft.view, worker);
   const runs = rows(draft.view, "runs", { state: ["queued", "claimed"] });
@@ -263,13 +406,18 @@ function claimNext(draft: Draft, worker: string, claim: string) {
     agents.includes(ruleNamed(draft, run.rule)?.to ?? "") &&
     Date.parse(run.not_before) <= draft.now &&
     ruleNamed(draft, run.rule) &&
+    !draft.view.get("config", issueKey(run.rule, run.lane))?.appHandoff &&
     !claimed.some((other) => other.grp === run.grp && other.lane === run.lane) &&
     claimed.filter((other) => other.grp === run.grp).length < groupLimit(run.grp);
   // The same claim again means the answer got lost: it gets back the run it already has.
   const held = claimed.find((run) => run.claim === claim && workerOf(draft.view, run) === worker);
   const run = held ?? runs.find(claimable);
   if (!run) return null;
-  if (!held) assignQueued(draft, run);
+  if (!held) {
+    assignQueued(draft, run);
+    const resume = followupSession(draft, draft.view.get("runs", run.id)!);
+    if (resume) put(draft, "runs", run.id, { resume });
+  }
   const since = held ? { claimed_at: run.claimed_at, link: run.link } : { claimed_at: draft.at, link: null };
   const rules_version = held ? run.rules_version : draft.view.get("config", "rules")!.version;
   const claiming = { state: "claimed", claim, issued: draft.seq, seen_at: draft.at, rules_version, ...since };
@@ -359,6 +507,12 @@ function applyReceipt(draft: Draft, run: Row, result: Result) {
   const rule = ruleNamed(draft, run.rule);
   const summary = result.summary ?? "";
   const rejected: Rejected[] = [];
+  const verifiedBranches = result.outcome === "done" && result.testBranchesPushed;
+  if (verifiedBranches && jobOf(draft.view, run, draft.env).context.approvedPlan) {
+    businessStage(draft, run.rule, run.lane, "test_branch_pushed", {
+      stageLabel: `测试分支已推送: ${[...new Set(verifiedBranches)].sort().join("、")}`,
+    });
+  }
   put(draft, "runs", id, { state: result.outcome, finished_at: draft.at, summary, error: null, cancel_at: null });
   closeOpen(draft, (key) => key === `run:${id}:failing`, "后来跑成了");
   closeOpen(draft, (key) => key === `run:${id}:unknown`, "结果回来了");
@@ -372,7 +526,31 @@ function applyReceipt(draft: Draft, run: Row, result: Result) {
     if (card) closeCard(draft, card, item.reason.trim(), `第 ${id} 轮`);
     else rejected.push({ card: item.card, reason: "不在本轮核对范围" });
   }
-  for (const ask of result.ask ?? []) cardFromReceipt(draft, run, "ask", ask);
+  const runRule = configuration(draft.view, run.rules_version).rules.find((item) => item.name === run.rule);
+  for (const ask of result.ask ?? []) {
+    const planApproval = Boolean(runRule?.planApproval && ask.key === PLAN_KEY);
+    if (planApproval && (!run.lane || JSON.stringify(ask.options) !== JSON.stringify(PLAN_OPTIONS))) {
+      rejected.push({ what: "ask", reason: "开发方案需要有效的 subject 和固定的确认选项" });
+      continue;
+    }
+    if (planApproval && runRule?.prepareWorktrees) {
+      if (
+        !ask.repositories?.length ||
+        !ask.repositories.every((alias) => Object.hasOwn(runRule.repositories ?? {}, alias))
+      ) {
+        rejected.push({ what: "ask", reason: "开发方案必须列出本轮要准备的已登记仓库" });
+        continue;
+      }
+      const text = `确认后准备这些仓库的任务 worktree：${ask.repositories.join("、")}。有 origin 时会拉取其主分支。\n\n${ask.text}`;
+      if ([...text].length > 4000) {
+        rejected.push({ what: "ask", reason: "方案和仓库范围合计不能超过 4000 字" });
+        continue;
+      }
+      cardFromReceipt(draft, run, "ask", { ...ask, text }, true);
+      continue;
+    }
+    cardFromReceipt(draft, run, "ask", ask, planApproval);
+  }
   for (const notice of result.notice ?? []) cardFromReceipt(draft, run, "notice", notice);
   if (rule?.tell === "always" && result.outcome === "done") {
     const once = { fyi: true, once: true, ...threadOf(run), source: sourceOf(draft.view, id), run: id };
@@ -419,13 +597,19 @@ function finish(draft: Draft, id: number, token: string, given: unknown) {
 function answer(draft: Draft, id: number, given: Row) {
   const card = draft.view.get("cards", id);
   if (!card) throw new NotFound("没有这张卡片");
+  const channel = given.channel === undefined ? undefined : draft.rules.channels[given.channel];
   if (given.channel !== undefined) {
-    const allowed = draft.rules.channels[given.channel]?.answerers;
+    const allowed = channel?.answerers;
     if (allowed && !allowed.includes(given.by ?? "")) throw new AuthError("这个人不能回答这张卡片");
     const delivery = draft.view.get("deliveries", `${id}:${given.channel}`);
     if (!delivery?.ref || delivery.ref !== given.ref) throw new AuthError("不是发出去的那条消息");
   }
   if (card.state !== "open") return { changed: false, state: card.state };
+  if (card.plan_approval) {
+    const owner = given.channel === undefined && given.by === "本人";
+    const allowedChannel = channel?.planApprovals === true && channel.answerers?.includes(given.by ?? "");
+    if (!owner && !allowedChannel) throw new AuthError("请用本人 CLI 或已授权的通道回答开发方案卡片");
+  }
   if (given.by !== undefined && (typeof given.by !== "string" || [...given.by].length > ANSWER_BY)) {
     throw new InputError(`回答人最多 ${ANSWER_BY} 字`);
   }
@@ -447,6 +631,32 @@ function answer(draft: Draft, id: number, given: Row) {
   if (given.choice === undefined ? !text : !inRange) throw new InputError("没有这个选项");
   const rule = card.rule ? ruleNamed(draft, card.rule) : undefined;
   const { lane: subject, title: summary, hops = 0 } = card;
+  if (card.key.startsWith("test-review:")) {
+    if (
+      !(given.channel === undefined && given.by === "本人") &&
+      !(channel?.planApprovals === true && channel.answerers?.includes(given.by ?? ""))
+    )
+      throw new AuthError("请由已授权的负责人处理提测确认");
+    const current = draft.view.get("config", issueKey(card.rule, subject));
+    if (current?.stage !== "deployed" || current.reviewCard !== id) throw new Conflict("该提测卡已过期");
+    if (given.choice === 0) {
+      closeCard(draft, card, "已确认通知需求方", given.by, text);
+      put(draft, "cards", id, { choice: 0, decided_at: draft.at });
+      businessStage(draft, card.rule, subject, "test_approved", {
+        deployment: current.deployment,
+        evidence: current.evidence,
+      });
+      const notifyIssue = /^[A-Z][A-Z0-9_-]*-\d+(?=\s|$)/.exec(card.source_title ?? "")?.[0];
+      return { changed: true, state: "closed", ...(notifyIssue && { notifyIssue, notifyStageAt: draft.at }) };
+    }
+    if (given.choice !== 1 || !text || !rule) throw new InputError("退回时请填写修改意见");
+    businessStage(draft, card.rule, subject, "accepted", { evidence: text });
+  }
+  if (card.plan_approval && given.choice === 0) {
+    const version = draft.view.get("config", "rules")!.version;
+    if (!rule?.planApproval || !isCurrentPlan(draft.view, card, rule.to, version))
+      throw new Conflict("方案已过期，请查看最新方案");
+  }
   const event = { id: `card:${id}`, type: "card.answered", subject, summary, hops };
   const eventId = recordEvent(draft, card.source ?? SCHEDULE, event, rule ? [rule.name] : []);
   const decision = { choice: given.choice ?? null, answer: text, by: given.by ?? null, decided_at: draft.at };
@@ -500,7 +710,8 @@ function tick(draft: Draft) {
   const isDue = (timer: Row) => timer.event_id === null && Date.parse(timer.at) <= now;
   const due = rows(draft.view, "timers", { event_id: null }).filter(isDue);
   for (const timer of due.sort((a, b) => a.at.localeCompare(b.at))) {
-    const rule = ruleNamed(draft, timer.rule);
+    const candidate = ruleNamed(draft, timer.rule);
+    const rule = candidate && !issueClosed(draft, candidate, timer.lane) ? candidate : undefined;
     const event = { id: `timer:${timer.id}`, type: "timer.due", subject: timer.lane, hops: timer.hops ?? 0 };
     const eventId = recordEvent(draft, timer.source, event, rule ? [rule.name] : []);
     put(draft, "timers", timer.id, { event_id: eventId });
@@ -565,9 +776,326 @@ const HANDLERS: Record<string, (draft: Draft, ...args: any[]) => unknown> = {
       }
     }
     const run = heldRun(draft, id, token, ["claimed"]);
+    if (run.lane?.startsWith("loop:")) {
+      const stage = jobOf(draft.view, run, draft.env).context.approvedPlan ? "coding" : "planning";
+      const current = draft.view.get("config", issueKey(run.rule, run.lane));
+      if (!current?.stage || ["accepted", "planning", "plan_review", "coding"].includes(current.stage)) {
+        if (current?.stage !== stage) businessStage(draft, run.rule, run.lane, stage);
+      }
+    }
     put(draft, "runs", id, { session: session ?? run.session, link: link ?? run.link, seen_at: draft.at });
   },
   finish,
+  issueDisposition(draft, given) {
+    const { target, action, reason } = given ?? {};
+    if (target !== undefined) {
+      if (
+        (target?.kind !== "card" && target?.kind !== "run") ||
+        !Number.isSafeInteger(target.id) ||
+        target.id < 1 ||
+        !["close", "reopen", "archive", "restore"].includes(action)
+      )
+        throw new InputError("任务或操作不正确");
+      const { kind, id } = target;
+      const task = draft.view.get(kind === "card" ? "cards" : "runs", id);
+      if (!task || (kind === "card" ? task.run_id != null || task.kind !== "ask" : Boolean(task.lane)))
+        throw new NotFound("没有这个独立任务");
+      const key = `issue:task:${kind}:${id}`;
+      const identity = { target: { kind, id }, rule: task.rule || "未归属", title: task.title || `第 ${id} 轮` };
+      if (action === "close") {
+        if (typeof reason !== "string" || !reason.trim() || reason.length > 500)
+          throw new InputError("请填写 500 字以内的结案原因");
+        if (kind === "run" && ["queued", "claimed", "unknown"].includes(task.state))
+          throw new Conflict("轮次仍未结束，暂不能结案");
+        if (draft.view.get("config", key)?.closed) return { ok: true };
+        const cards = kind === "card" ? [task] : rows(draft.view, "cards", { run_id: id, state: "open" });
+        for (const card of cards) {
+          if (card.state === "open") closeCard(draft, card, reason.trim(), "本人");
+        }
+        put(draft, "config", key, { ...identity, closed: true, reason: reason.trim(), closedAt: draft.at });
+      } else if (action === "reopen") {
+        if (kind === "card") throw new Conflict("独立卡片结案后不能重新提交");
+        put(draft, "config", key, { ...identity, closed: false, reason: null, closedAt: null });
+      } else {
+        put(draft, "config", key, { ...identity, archived: action === "archive" });
+      }
+      return { ok: true };
+    }
+    const { rule, subject, card: deliveryCard, version, environment, receipt, expectedStageAt } = given ?? {};
+    if (
+      typeof rule !== "string" ||
+      !rule ||
+      typeof subject !== "string" ||
+      !subject ||
+      subject.length > 500 ||
+      ![
+        "close",
+        "reopen",
+        "archive",
+        "restore",
+        "testing",
+        "coded",
+        "deployed",
+        "delivered",
+        "test-notified",
+        "manual-test-notified",
+        "released",
+        "app-handoff",
+        "app-note",
+        "app-return",
+        "set-display-status",
+        "add-progress",
+        "edit-progress",
+      ].includes(action)
+    )
+      throw new InputError("事项或操作不正确");
+    const runs = rows(draft.view, "runs", { rule, lane: subject });
+    if (!runs.length) throw new NotFound("没有这个事项");
+    const key = issueKey(rule, subject);
+    const current = draft.view.get("config", key);
+    const active = runs.some((run) => ["queued", "claimed", "unknown"].includes(run.state));
+    if (action === "set-display-status") {
+      if (current?.closed) throw new Conflict("事项已结案");
+      const status = given.status;
+      if (typeof status !== "string" || (status !== "auto" && !Object.hasOwn(manualStatusLabels, status)))
+        throw new InputError("请选择有效的展示状态");
+      const label = status === current?.stage ? current.stageLabel : manualStatusLabels[status];
+      const change = { status, label: status === "auto" ? "恢复自动状态" : label, at: draft.at };
+      put(draft, "config", key, {
+        rule,
+        subject,
+        manualStatus: status === "auto" ? null : change,
+        manualStatusHistory: [...manualStatusHistory(current), change],
+      });
+      return { ok: true };
+    }
+    if (action === "add-progress" || action === "edit-progress") {
+      if (typeof reason !== "string" || !reason.trim() || reason.length > 500)
+        throw new InputError("请填写 500 字以内的进展说明");
+      const notes = [...(current?.progressNotes ?? [])];
+      if (action === "edit-progress") {
+        const { index, expectedText, expectedEditedAt } = given;
+        const note = Number.isSafeInteger(index) && index >= 0 ? notes[index] : undefined;
+        if (!note) throw new NotFound("找不到这条手动进展");
+        if (note.text !== expectedText || (note.editedAt ?? null) !== expectedEditedAt)
+          throw new Conflict("这条进展已更新，请刷新后再编辑");
+        if (note.text === reason.trim()) return { ok: true };
+        notes[index] = { ...note, text: reason.trim(), editedAt: draft.at };
+      } else {
+        notes.push({ text: reason.trim(), at: draft.at });
+      }
+      put(draft, "config", key, {
+        rule,
+        subject,
+        progressNotes: notes,
+      });
+      return { ok: true };
+    }
+    if (action === "manual-test-notified") {
+      if (!subject.startsWith("loop:") || typeof receipt !== "string" || !receipt.trim() || receipt.length > 200)
+        throw new InputError("缺少手动提测通知回执");
+      if (current?.manualTestNotice?.receipt === receipt) return { ok: true };
+      put(draft, "config", key, { rule, subject, manualTestNotice: { receipt, at: draft.at } });
+      if (
+        !active &&
+        !current?.closed &&
+        !["released", "testing"].includes(current?.stage) &&
+        current?.stageAt === expectedStageAt
+      ) {
+        const card = current?.reviewCard && draft.view.get("cards", current.reviewCard);
+        if (card?.state === "open") closeCard(draft, card, "已手动发送提测通知", "本人");
+        businessStage(draft, rule, subject, "testing", { evidence: receipt, deployment: current?.deployment });
+      }
+      return { ok: true };
+    }
+    if (action === "app-handoff") {
+      if (current?.closed || current?.appHandoff || runs.some((run) => ["claimed", "unknown"].includes(run.state)))
+        throw new Conflict("请等当前轮次结束，再转 App 接手");
+      const run = runs.find(({ id }) => id === given.run);
+      if (
+        !run?.session ||
+        !/^[a-zA-Z0-9-]+$/.test(run.session) ||
+        !/^[a-z][a-z0-9+.-]*:\/\/threads\/[a-zA-Z0-9-]+$/.test(run.link ?? "") ||
+        !run.link.endsWith(`/${run.session}`)
+      )
+        throw new InputError("请选择有桌面会话链接的轮次");
+      if (deliveryCard !== undefined) {
+        const card = draft.view.get("cards", deliveryCard);
+        if (
+          !card ||
+          card.rule !== rule ||
+          card.lane !== subject ||
+          card.state !== "open" ||
+          card.kind !== "ask" ||
+          card.plan_approval ||
+          card.key.startsWith("test-review:")
+        )
+          throw new Conflict("只能关联此事项的待处理操作卡");
+      }
+      put(draft, "config", key, {
+        rule,
+        subject,
+        appHandoff: { id: draft.seq, run: run.id, link: run.link, card: deliveryCard ?? null, at: draft.at },
+      });
+      return { ok: true };
+    }
+    if (action === "app-note" || action === "app-return") {
+      const handoff = current?.appHandoff;
+      if (!handoff || handoff.id !== given.handoff) throw new Conflict("App 接手记录已变化，请刷新");
+      if (typeof reason !== "string" || !reason.trim() || reason.length > 4000)
+        throw new InputError("请填写 4000 字以内的 App 操作结果");
+      const text = reason.trim();
+      const note = { text, at: draft.at };
+      if (action === "app-note") {
+        const notes = handoff.notes ?? (handoff.note ? [handoff.note] : []);
+        put(draft, "config", key, { appHandoff: { ...handoff, note, notes: [...notes, note] } });
+        return { ok: true };
+      }
+      const targetRule = ruleNamed(draft, rule);
+      const run = draft.view.get("runs", handoff.run);
+      if (!targetRule?.parallel || !run) throw new Conflict("找不到接手轮次或当前规则已不支持按事项续办");
+      const card = handoff.card == null ? undefined : draft.view.get("cards", handoff.card);
+      if (card?.state === "open") closeCard(draft, card, "已通过 App 接手处理", "本人", text);
+      const event = recordEvent(
+        draft,
+        sourceOf(draft.view, run.id) ?? SCHEDULE,
+        {
+          id: `app-handoff:${handoff.id}`,
+          type: "app.returned",
+          subject,
+          summary: "负责人已从桌面应用交回",
+          detail: text,
+        },
+        [rule],
+      );
+      const compatible =
+        run.agent === targetRule.to && run.rules_version === draft.view.get("config", "rules")?.version;
+      enqueue(draft, targetRule, event, subject, compatible ? run.session : null);
+      put(draft, "config", key, {
+        appHandoff: null,
+        appResult: { ...note, notes: handoff.notes ?? (handoff.note ? [handoff.note] : []) },
+      });
+      return { ok: true };
+    }
+    if (["coded", "deployed", "delivered", "test-notified", "released"].includes(action)) {
+      if (!subject.startsWith("loop:") || current?.closed || active)
+        throw new Conflict("事项仍在运行、已结案或不支持该业务阶段");
+      const valid = (value: unknown, max: number) => typeof value === "string" && !!value.trim() && value.length <= max;
+      if (action === "deployed") {
+        if (!["coded", "test_branch_pushed"].includes(current?.stage)) throw new Conflict("请先记录编码完成");
+        if (!valid(version, 150) || !valid(environment, 150) || !valid(reason, 1000))
+          throw new InputError("请填写部署版本、测试环境和自测及部署核验结果");
+        const latest = runs.reduce((previous, run) => (run.id > previous.id ? run : previous));
+        const source = sourceOf(draft.view, latest.id);
+        const origin = rows(draft.view, "events", { subject, source }).find((event) => event.type.endsWith(".created"));
+        const deployment = { version: version.trim(), environment: environment.trim() };
+        const result = createCard(draft, {
+          key: `test-review:${key}:${deployment.version}`,
+          once: true,
+          kind: "ask",
+          title: `${origin?.summary?.split(" ", 1)[0] ?? rule} · 确认通知需求方提测`,
+          text: `部署版本：${deployment.version}\n测试环境：${deployment.environment}\n\n${reason.trim()}`,
+          options: ["确认提测", "退回修改"],
+          rule,
+          lane: subject,
+          source,
+          run: latest.id,
+          agent: latest.agent,
+          session: latest.session,
+          grp: latest.grp,
+          source_title: origin?.summary,
+          source_link: origin?.link,
+        });
+        if (result.duplicate) throw new Conflict("该版本已发过提测卡，请记录新的部署版本");
+        businessStage(draft, rule, subject, "deployed", {
+          deployment,
+          reviewCard: result.card,
+          evidence: reason.trim(),
+        });
+      } else if (action === "test-notified" || action === "released") {
+        const stage = action === "test-notified" ? "testing" : "released";
+        if (!valid(receipt, 200)) throw new InputError("缺少通知发送回执");
+        if (current?.stage === stage && current.evidence === receipt) return { ok: true };
+        if (
+          current?.stageAt !== expectedStageAt ||
+          (action === "test-notified" && current?.stage !== "test_approved") ||
+          (action === "released" && current?.stage === "deployed")
+        )
+          throw new Conflict("当前阶段已变化，请核对通知回执");
+        businessStage(draft, rule, subject, stage, { evidence: receipt, deployment: current?.deployment });
+      } else {
+        if (!valid(reason, 1000)) throw new InputError("请填写核验记录");
+        if (["deployed", "test_approved", "testing", "released"].includes(current?.stage))
+          throw new Conflict("该事项已进入提测或上线阶段");
+        if (deliveryCard !== undefined) {
+          const card = draft.view.get("cards", deliveryCard);
+          if (
+            action !== "delivered" ||
+            !card ||
+            card.rule !== rule ||
+            card.lane !== subject ||
+            card.state !== "open" ||
+            card.kind !== "ask" ||
+            card.plan_approval ||
+            card.key.startsWith("test-review:")
+          )
+            throw new Conflict("交付卡已变化，或不属于该事项");
+          closeCard(draft, card, reason.trim(), "本人");
+        }
+        businessStage(draft, rule, subject, action, { evidence: reason.trim() });
+      }
+    } else if (action === "testing") {
+      if (subject.startsWith("loop:")) throw new Conflict("Octo 事项须凭提测通知回执推进阶段");
+      const current = draft.view.get("config", key);
+      if (current?.closed || runs.some((run) => ["queued", "claimed", "unknown"].includes(run.state)))
+        throw new Conflict("事项已结案或仍有未结束的轮次，暂不能标记提测");
+      if (deliveryCard !== undefined) {
+        const card = draft.view.get("cards", deliveryCard);
+        if (
+          !card ||
+          card.rule !== rule ||
+          card.lane !== subject ||
+          card.state !== "open" ||
+          card.kind !== "ask" ||
+          card.plan_approval ||
+          typeof reason !== "string" ||
+          !reason.trim() ||
+          reason.length > 1000
+        )
+          throw new Conflict("交付卡已变化，或不属于该事项");
+        closeCard(draft, card, reason.trim(), "本人");
+      }
+      if (current?.stage !== "testing")
+        put(draft, "config", key, { rule, subject, stage: "testing", stageAt: draft.at });
+    } else if (action === "close") {
+      if (current?.appHandoff) throw new Conflict("请先交回 App 接手任务");
+      if (typeof reason !== "string" || !reason.trim() || reason.length > 500)
+        throw new InputError("请填写 500 字以内的结案原因");
+      if (runs.some((run) => ["queued", "claimed", "unknown"].includes(run.state)))
+        throw new Conflict("还有排队、运行或状态待核对的轮次，暂不能结案");
+      if (draft.view.get("config", key)?.closed) return { ok: true };
+      for (const card of rows(draft.view, "cards", { rule, lane: subject, state: "open" })) {
+        closeCard(draft, card, "事项已人工结案", "本人");
+      }
+      put(draft, "config", key, {
+        rule,
+        subject,
+        closed: true,
+        reason: reason.trim(),
+        closedAt: draft.at,
+        stage: null,
+        manualStatus: null,
+        ...(current?.manualStatus && { manualStatusHistory: manualStatusHistory(current) }),
+        stageLabel: null,
+        stageAt: null,
+      });
+    } else if (action === "reopen") {
+      put(draft, "config", key, { rule, subject, closed: false, reason: null, closedAt: null });
+    } else {
+      put(draft, "config", key, { rule, subject, archived: action === "archive" });
+    }
+    return { ok: true };
+  },
   cancel(draft, id) {
     const run = draft.view.get("runs", id);
     if (!run) throw new NotFound("没有这一轮");
@@ -579,6 +1107,7 @@ const HANDLERS: Record<string, (draft: Draft, ...args: any[]) => unknown> = {
     const card = draft.view.get("cards", id);
     if (!card) throw new NotFound("没有这张卡片");
     if (card.state !== "open") return false;
+    if (card.key.startsWith("test-review:")) throw new Conflict("请使用提测卡的确认或退回选项");
     closeCard(draft, card, reason, by);
     return true;
   },

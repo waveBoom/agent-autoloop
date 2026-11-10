@@ -3,6 +3,7 @@ import type { SQLInputValue } from "node:sqlite";
 import { describeCron, dayStart, nextRun, parseCron } from "./cron.ts";
 import { SEEN_EVERY } from "./due.ts";
 import { iso, type Row } from "./evolve.ts";
+import { issueProgress, manualStatusLabels } from "./issue-progress.ts";
 import type { cardView } from "./query.ts";
 import { cronOf, eventRule, SCHEDULE, type Rules } from "./rules.ts";
 
@@ -80,13 +81,37 @@ export function stateOf(now: number, before: number | undefined, rules: Rules, {
   const hasMore = page.length > PAGE;
   const byId = new Map([...page.slice(0, PAGE), ...active].map((run) => [run.id, run]));
   const visible = [...byId.values()].sort((a, b) => b.id - a.id);
+  const issueDispositions = before
+    ? []
+    : all<{ data: string }>("SELECT data FROM projections WHERE collection='config' AND key GLOB 'issue:*'").map(
+        ({ data }) => JSON.parse(data),
+      );
+  const issueStatuses: Record<string, { status: string; label: string }> = {};
+  for (const { rule, lane } of [
+    ...visible,
+    ...openCards,
+    ...issueDispositions.map(({ rule, subject }) => ({ rule, lane: subject })),
+  ]) {
+    if (!rule || !lane) continue;
+    const key = JSON.stringify([rule, lane]);
+    if (Object.hasOwn(issueStatuses, key)) continue;
+    const { status, label } = issueProgress(all, lane, rule);
+    issueStatuses[key] = { status, label };
+  }
+  const ownerCard = (card: Row) => ({ ...view(card), runId: card.run_id ?? null, subject: card.lane ?? "" });
   return {
     now: iso(now),
     timezone: rules.timezone,
     spending: spendingOf(all, now, rules.timezone),
     totals: { ...tally(counts), attention: openCards.length },
-    cards: openCards.map((card) => view(card)),
-    recentCards: recentCards.map((card) => view(card)),
+    cards: openCards.map(ownerCard),
+    supportsStandaloneTasks: true,
+    supportsBusinessStages: true,
+    supportsAppHandoff: true,
+    issueDispositions,
+    issueStatuses,
+    manualStatusLabels,
+    recentCards: recentCards.map(ownerCard),
     sources: Object.entries(rules.sources).map(([id, { name }]) => {
       const events = all<Row>("SELECT COUNT(*) AS n FROM events WHERE source = ?", [id])[0].n as number;
       return { id, name, events };
@@ -114,6 +139,7 @@ export function stateOf(now: number, before: number | undefined, rules: Rules, {
     runs: visible.map((run) => ({
       id: run.id as number,
       rule: run.rule,
+      subject: run.lane,
       agent: run.agent,
       state: run.state,
       attempts: run.attempts,

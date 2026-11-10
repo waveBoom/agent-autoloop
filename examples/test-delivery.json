@@ -1,0 +1,8 @@
+{
+  "testUrl": "https://test.example.invalid/",
+  "repositories": {
+    "monitor": {
+      "testBranch": "test"
+    }
+  }
+}

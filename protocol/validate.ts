@@ -10,7 +10,15 @@ export const ANSWER_REF = 500;
 /** A channel's own reference to the message it sent. */
 export const DELIVERY_REF = 500;
 export type Later = { key: string; at?: string; about?: string; cancel?: boolean };
-export type Ask = { title: string; text: string; options: string[]; recommend?: number; about?: string; key?: string };
+export type Ask = {
+  title: string;
+  text: string;
+  options: string[];
+  recommend?: number;
+  about?: string;
+  key?: string;
+  repositories?: string[];
+};
 export type Notice = { title: string; text: string; key?: string };
 export type Usage = { input?: number; output?: number; cached?: number; cost?: number };
 
@@ -28,6 +36,7 @@ export type Result = {
   error?: string;
   session?: string;
   usage?: Usage;
+  testBranchesPushed?: string[];
   ask?: Ask[];
   notice?: Notice[];
   resolve?: { card: number; reason: string }[];
@@ -108,11 +117,17 @@ export function dateTime(value: unknown): boolean {
 }
 
 const validAsk = (ask: Item) =>
-  only(ask, ["title", "text", "options", "recommend", "about", "key"]) &&
+  only(ask, ["title", "text", "options", "recommend", "about", "key", "repositories"]) &&
   text(ask.title, 200) &&
   text(ask.text, 4000) &&
   optional(ask.about, 4000) &&
   optional(ask.key, 100) &&
+  (ask.repositories === undefined ||
+    (Array.isArray(ask.repositories) &&
+      ask.repositories.length > 0 &&
+      ask.repositories.length <= 20 &&
+      ask.repositories.every((id) => typeof id === "string" && /^[a-z][a-z0-9-]{0,99}$/.test(id) && id.trim() === id) &&
+      new Set(ask.repositories).size === ask.repositories.length)) &&
   Array.isArray(ask.options) &&
   ask.options.length >= 2 &&
   ask.options.length <= 5 &&
@@ -152,7 +167,19 @@ export function parseResult(input: unknown): Result {
   }
   const result = { ...input } as Item;
   if (
-    !only(result, ["outcome", "summary", "error", "session", "usage", "ask", "notice", "resolve", "later", "events"])
+    !only(result, [
+      "outcome",
+      "summary",
+      "error",
+      "session",
+      "usage",
+      "ask",
+      "notice",
+      "resolve",
+      "later",
+      "events",
+      "testBranchesPushed",
+    ])
   ) {
     throw new InputError("结果里有不认识的字段");
   }
@@ -163,6 +190,16 @@ export function parseResult(input: unknown): Result {
     throw new InputError("summary、error、session 最多 500 字");
   }
   if (!validUsage(result.usage)) throw new InputError("usage 要是对象，里面要是有限的非负数字");
+  if (
+    result.testBranchesPushed !== undefined &&
+    (!Array.isArray(result.testBranchesPushed) ||
+      result.testBranchesPushed.length < 1 ||
+      result.testBranchesPushed.length > 20 ||
+      !result.testBranchesPushed.every(
+        (branch) => typeof branch === "string" && /^[A-Za-z0-9][A-Za-z0-9._/-]{0,149}$/.test(branch),
+      ))
+  )
+    throw new InputError("测试分支回执无效");
   if (!listOf(result.ask, 5, validAsk)) {
     throw new InputError("ask 每一项要有 title、text 和 2 到 5 个 options，recommend 是其中一个的序号，最多 5 项");
   }

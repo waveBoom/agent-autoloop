@@ -32,6 +32,18 @@ description: 配置 Agent 自动化中台：加规则、接新的事件插件、
 
 现成场景和内置插件从 [README](../../README.md#拿来即用的场景模板)进入，开发示例见[写插件](../../docs/plugins.md)。用户想接自动化时先从例子改，不要从零写：`examples/recipes/` 里有早报（`morning-brief`）、处理 GitHub issue（`github-issues`）、线上报错（`ops-alerts`）、反馈处理（`feedback`）、网站巡检（`website-watch`）、飞书周报与业务摘要（`feishu-brief`）和 Claude 浏览器交接（`browser-handoff`），每个都有规则、Skill 和写明权限原因的 README。反馈、巡检、飞书摘要和浏览器交接默认飞书本人私聊；按模板说明替换虚构标识，业务资料留在私有目录，读取用本人身份，通知用机器人身份。要写新的 Agent、通道或事件插件，看教程 `docs/plugins.md` 和最小例子 `examples/plugins/`。
 
+### 一条规则关联多个代码仓库
+
+规则可选填 `repositories`：例如 `"repositories": {"web": {"path": "/Users/example/code/tvm-web", "baseBranch": "main"}}`。别名以小写字母开头，只含小写字母、数字和连字符；每项必须填写本机绝对路径或 `~/` 路径，以及有效基线分支名。可以保留 `cwd` 为仓库外的工作流目录，并在其中维护 `AGENTS.md`、`docs/agent-memory/` 和任务资料。
+
+新 Hub 将声明传入 Job，新 Worker 将其加入提示词；未填写的旧规则保持原行为。配置格式检查不访问仓库，不证明路径或分支存在。此步骤不自动创建 worktree、切换分支、扩大权限或续接 Issue 会话。用 `rules explain` 核对声明，操作代码前读取目标仓库的规则。完整字段与升级兼容性见协议「规则的仓库声明」。
+
+需要先审方案的事件规则设 `planApproval: true` 并配置 `parallel`，按稳定的 Issue `subject` 隔离。派发先降为只读，需要开发时发方案卡并结束本轮。本人审阅卡片正文后用 `agent-autoloop answer <卡片编号> 1` 确认方案和范围，选项 2 退回修改。后续新增需求重新只读评估。配置和确认细节见协议「开发方案确认」。
+
+普通评论要续接原会话时，在事件规则里设置 `resumeOn: ["task.comment"]` 和 `parallel`，同一事项始终使用相同且非空的 `subject`。领取时仅复用执行目标兼容的最近会话。确认门槛按本轮重新判断。
+
+规则配置 `prepareWorktrees: true` 后，开发方案卡的 `ask.repositories` 要列出本轮需操作的已登记仓库别名。确认后由 Worker 拉取配置的主分支、准备或复用任务 worktree。分支名和基线按事项保留，续办时沿用。见协议「自动准备 Issue 工作区」。
+
 ## 写处理手册
 
 一条长期的活配一个 Skill。手册里写清这件事怎么算做完、怎么核实，不用写怎么结束一轮：提示词已经说了。几个要点：
@@ -86,6 +98,8 @@ Claude 主任务要委托 Codex 操作网页时，从 `examples/recipes/browser-
 同一个飞书应用的卡片点击只能有一个监听，只在一台电脑上跑。
 
 **只会发文字的（钉钉、企微的群机器人，Slack、Discord 的 Webhook）**：用 `plugins/webhook/channel.ts`，`config.json` 的通道项写 `"use": "webhook"`、`"platform": "dingtalk"` 和 `"url": "已有的 Webhook 地址"`；平台也可选 `wecom`、`slack`、`discord`。`rules.json` 里写 `"links": true`，卡片链接本身就能回答；`config.json` 的 `hub.publicUrl` 要配成手机或电脑能打开的地址。
+
+**Octo 群或子区通知**：用 `plugins/octo/channel.ts`。通道选项填已绑定 Bot 的 `botConfig` 绝对路径、`channelId` 与 `channelType`（群为 2，子区为 5）。默认消息附本机回答命令。开启按钮审批时，把本机通道的 `approver` 和规则里的 `answerers` 绑定到同一个 Octo UID，并显式允许 `planApprovals`。发卡和拉取点击由 Hub 的通道负责。完整配置见 `docs/plugins.md`。
 
 **有按钮的新通道**：在 `~/.agent-autoloop/plugins/<名字>/channel.ts` 写一个，照 `plugins/feishu/channel.ts`：循环领卡片、发或改、报告；收到点击转给 `hub.answer`。协议在 `docs/protocol.md`，用别的语言写也行，只要会发 HTTP。
 

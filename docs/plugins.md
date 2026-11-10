@@ -49,6 +49,8 @@ node --disable-warning=ExperimentalWarning --test --test-name-pattern='agent-aut
 
 只需要打印最后一条消息时，用内置 `command` 加参数数组即可，不必写插件。
 
+Job 的 `rule` 可选包含 `repositories`，结构为 `{别名: {path, baseBranch}}`。Worker 会把它写入 `turn.prompt`，不改变 `turn.cwd` 或 `turn.access`；现有插件不需要新增方法或参数。它仅是可信规则声明，不自动授权访问仓库或创建工作区。省略时沿用旧行为，详见[协议](protocol.md#规则的仓库声明)。
+
 ### 浏览器接入
 
 浏览器工具装在运行 Agent 的电脑上，由该 CLI 的工具配置或项目 Skill 提供。Codex 插件启动的是后台 [`codex exec`](https://developers.openai.com/codex/noninteractive/)；可以使用它已配置的 [MCP 工具](https://developers.openai.com/codex/mcp/)，不能只凭桌面应用能打开网页就认定后台也能访问同一浏览器。
@@ -81,6 +83,28 @@ Claude 委托 Codex 的完整规则、Skill 和参数调用脚本见[浏览器�
 ```
 
 能收回调的通道要在规则里设置 `answerers`，没设时通道里谁都能回答，`doctor` 会提醒；只能发文字的通道设置 `links: true`，发送 `card.link`。拿到链接的人能回答这张卡片。
+
+### Octo 通知
+
+内置 `octo` 通道可以复用已绑定的 Codex Channel Bot 配置。先在 `rules.json` 的 `channels` 中登记 `"octo": { "name": "Octo" }`，并签发同名 Hub 通道密钥。然后在本机 `config.json` 的 `channels` 中配置：
+
+```json
+{
+  "octo": {
+    "use": "octo",
+    "key": "Hub 通道密钥",
+    "botConfig": "/绝对路径/机器人/config.json",
+    "channelId": "目标群或子区 ID",
+    "channelType": 5
+  }
+}
+```
+
+`channelType` 为 `2` 时发到群，为 `5` 时发到子区。Bot 配置文件须包含 `botToken` 和 HTTPS `apiUrl`；不需要启动 Codex Channel Gateway。Hub 会把要发给本人的卡片正文投递到配置的目的地，所以应选择允许接收这些内容的子区。
+
+默认发送文字通知，审批用消息中的本机命令完成。直接从源码运行时，可设置 `answerCommand` 为 `node /绝对路径/bin/agent-autoloop.ts answer`。
+
+要在 Octo 里审批开发方案，在本机通道配置里增加 `"approver": "本人 Octo UID"`，并在 `rules.json` 的同名通道中设置 `"planApprovals": true, "answerers": ["同一个 Octo UID"]`。重新启动 Hub 后，通道为新的开发方案发原生按钮卡，并用该 Bot 拉取点击。为这个 Bot 只保留一个卡片事件消费者。Hub 记录决定后，通道更新原生卡的状态并移除按钮和输入框。
 
 通道和中台共用一个 Node 进程，外部调用应异步等待。内置飞书通道的用户查询、发送和更新均异步调用 CLI，发送期间中台仍能接收事件和心跳。
 

@@ -134,6 +134,11 @@ export function makeHandler(commit = "dev") {
     },
     stream: logStream,
     adapt: adaptWebhook,
+    notifyApprovedTest(issue, stageAt) {
+      void import("../cli/octo-issue-actions.ts")
+        .then(({ octoIssueAction }) => octoIssueAction("notify", [issue, "test"], undefined, stageAt))
+        .catch(() => console.warn(`${issue} 提测审批已记录，通知待核对。`));
+    },
   });
   fire();
   return {

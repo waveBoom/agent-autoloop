@@ -1,7 +1,7 @@
 // Reading the view: what the decisions and the doors ask of it, and the shapes they hand out.
 import { credential, type Environment } from "./credentials.ts";
 import { rows, type Fact, type Row, type View } from "./evolve.ts";
-import type { Rules } from "./rules.ts";
+import { worktreesOf, type Rules } from "./rules.ts";
 import type { Job } from "../protocol/job.ts";
 
 export function configuration(view: View, version?: number): Rules {
@@ -66,17 +66,41 @@ export function cardView(card: Row, env: Environment, ref: string | null = null,
     result,
     link,
     rule: card.rule,
+    ...(card.plan_approval && { planApproval: true }),
+    ...(card.key?.startsWith("test-review:") && { testReview: true }),
+    ...(card.source_link && { sourceLink: card.source_link }),
+    ...(card.source_title && { sourceTitle: card.source_title }),
     ...when,
   };
 }
 
+export function isCurrentPlan(view: View, card: Row, agent: string, rulesVersion: number): boolean {
+  if (!card.lane || !card.source || card.agent !== agent) return false;
+  const proposal = view.get("runs", card.run_id);
+  if (!proposal || proposal.rules_version !== rulesVersion) return false;
+  const lastEvent = Math.max(0, ...eventsOf(view, proposal.id).map((event) => event.id));
+  const newerPlan = rows(view, "cards", { rule: card.rule, lane: card.lane }).some(
+    (other) => other.plan_approval && other.id > card.id,
+  );
+  const newerInput = rows(view, "events", { source: card.source, subject: card.lane }).some(
+    (event) => event.id > lastEvent && event.id !== card.answer_event && JSON.parse(event.routed).includes(card.rule),
+  );
+  return !newerPlan && !newerInput;
+}
+
 export function jobOf(view: View, run: Row, env: Environment): Job {
   const rules = configuration(view, run.rules_version);
-  const { name, cwd, skill, prompt, emits } = rules.rules.find((rule) => rule.name === run.rule)!;
+  const rule = rules.rules.find((rule) => rule.name === run.rule)!;
+  const { name, cwd, skill, prompt, emits, repositories, planApproval, prepareWorktrees } = rule;
+  const worktrees = worktreesOf(rule, run.lane);
   const events = eventsOf(view, run.id);
   const eventIds = events.map((event) => event.id);
   const thread = { rule: run.rule, lane: run.lane };
   const answers = rows(view, "cards", { ...thread, answer_event: eventIds });
+  const approval =
+    planApproval && eventIds.length === 1 ? answers.find((card) => card.plan_approval && card.choice === 0) : undefined;
+  const approvedPlan =
+    approval && isCurrentPlan(view, approval, run.agent, run.rules_version) ? approval.text : undefined;
   const timers = rows(view, "timers", { ...thread, event_id: eventIds });
   const waiting = rows(view, "timers", { ...thread, event_id: null });
   const decided = ["decided", "done"]
@@ -88,11 +112,24 @@ export function jobOf(view: View, run: Row, env: Environment): Job {
     run: run.id,
     token: credential(env, "run", run.id, run.issued),
     attempt: run.attempts + 1,
-    rule: { name, cwd, skill, prompt, emits },
-    agent: { ...rules.agents[run.agent], id: run.agent },
+    rule: {
+      name,
+      cwd,
+      skill,
+      prompt,
+      emits,
+      ...(repositories !== undefined && { repositories }),
+      ...(worktrees && { worktrees }),
+      ...(planApproval && { planApproval }),
+      ...(prepareWorktrees && { prepareWorktrees }),
+    },
+    agent: { ...rules.agents[run.agent], id: run.agent, ...(planApproval && !approvedPlan && { access: "read" }) },
     session: run.session ?? run.resume,
     askFirst: rules.askFirst,
     context: {
+      ...(approvedPlan && { approvedPlan }),
+      ...(prepareWorktrees && { issueSubject: run.lane }),
+      ...(approvedPlan && approval?.repositories && { approvedRepositories: approval.repositories }),
       events: events.map(({ key: id, source, type, subject, summary, detail, link, received_at: receivedAt, hops }) => {
         const sourceName = rules.sources[source]?.name ?? source;
         return { id, source, sourceName, type, subject, summary, detail, link, receivedAt, hops: hops ?? 0 };
