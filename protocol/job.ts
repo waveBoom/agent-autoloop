@@ -1,4 +1,6 @@
 import type { Rule, Worktree } from "../kernel/rules.ts";
+
+export const requiresOriginalSession = (type: string) => type === "app.returned" || type === "session.retry";
 export type Job = {
   run: number;
   token: string;
@@ -25,6 +27,14 @@ export type Job = {
     approvedPlan?: string;
     approvedRepositories?: string[];
     issueSubject?: string;
+    previousSessions?: string[];
+    continuity?: {
+      originalIssue?: { summary: string; detail: string; link: string };
+      previousPlan?: { card: number; title: string; text: string; repositories?: string[]; note?: string };
+      recentRuns: { run: number; state: string; summary: string }[];
+      recentInputs: { type: string; summary: string; detail: string }[];
+      recentDecisions: { card: number; title: string; choice: string | null; note: string | null }[];
+    };
     events: {
       id: string;
       source: string;
@@ -49,7 +59,7 @@ export type Job = {
     }[];
     timers: { key: string; about: string; at: string }[];
     waiting: { key: string; about: string; at: string }[];
-    open: { card: number; title: string; text: string; at: string }[];
+    open: { card: number; title: string; text: string; at: string; requiresApproval?: boolean }[];
     decided: { card: number; title: string; choice: string | null; at: string }[];
   };
 };

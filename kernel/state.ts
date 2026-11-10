@@ -4,6 +4,7 @@ import { describeCron, dayStart, nextRun, parseCron } from "./cron.ts";
 import { SEEN_EVERY } from "./due.ts";
 import { iso, type Row } from "./evolve.ts";
 import { issueProgress, manualStatusLabels } from "./issue-progress.ts";
+import { localRecordsOf } from "./local-records.ts";
 import type { cardView } from "./query.ts";
 import { cronOf, eventRule, SCHEDULE, type Rules } from "./rules.ts";
 
@@ -84,7 +85,10 @@ export function stateOf(now: number, before: number | undefined, rules: Rules, {
   const issueDispositions = before
     ? []
     : all<{ data: string }>("SELECT data FROM projections WHERE collection='config' AND key GLOB 'issue:*'").map(
-        ({ data }) => JSON.parse(data),
+        ({ data }) => {
+          const disposition = JSON.parse(data);
+          return { ...disposition, localRecords: localRecordsOf(disposition) };
+        },
       );
   const issueStatuses: Record<string, { status: string; label: string }> = {};
   for (const { rule, lane } of [
@@ -108,6 +112,8 @@ export function stateOf(now: number, before: number | undefined, rules: Rules, {
     supportsStandaloneTasks: true,
     supportsBusinessStages: true,
     supportsAppHandoff: true,
+    supportsLatestSessionRetry: true,
+    supportsLocalRecords: true,
     issueDispositions,
     issueStatuses,
     manualStatusLabels,
@@ -138,10 +144,18 @@ export function stateOf(now: number, before: number | undefined, rules: Rules, {
     channels: Object.entries(rules.channels).map(([id, { name }]) => ({ id, name, ...presence(`channel:${id}`) })),
     runs: visible.map((run) => ({
       id: run.id as number,
+      number: run.lane
+        ? (all<{ n: number }>("SELECT COUNT(*) AS n FROM runs WHERE rule=? AND lane=? AND id<=?", [
+            run.rule,
+            run.lane,
+            run.id,
+          ])[0]?.n ?? 1)
+        : 1,
       rule: run.rule,
       subject: run.lane,
       agent: run.agent,
       state: run.state,
+      sessionBlocked: Boolean(run.session_blocked),
       attempts: run.attempts,
       createdAt: run.created_at,
       claimedAt: run.claimed_at,

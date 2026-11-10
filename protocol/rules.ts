@@ -156,8 +156,7 @@ function checkRule(issues: string[], rules: Rules, rule: Rule, names: Set<string
   }
   if (rule.planApproval === true) {
     const agent = rules.agents[rule.to];
-    if (agent?.use !== "codex" || agent.access === "full")
-      issues.push(`${where}的 planApproval 要用 read 或 edit 权限的 codex 插件`);
+    if (agent?.use !== "codex") issues.push(`${where}的 planApproval 要用 codex 插件`);
     if (!isObject(when) || !("source" in when) || !isCount(rule.parallel))
       issues.push(`${where}的 planApproval 要配置事件触发和 parallel，按 subject 隔离事项`);
   }

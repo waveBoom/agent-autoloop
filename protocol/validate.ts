@@ -37,6 +37,7 @@ export type Result = {
   session?: string;
   usage?: Usage;
   testBranchesPushed?: string[];
+  sessionBlocked?: true;
   ask?: Ask[];
   notice?: Notice[];
   resolve?: { card: number; reason: string }[];
@@ -179,6 +180,7 @@ export function parseResult(input: unknown): Result {
       "later",
       "events",
       "testBranchesPushed",
+      "sessionBlocked",
     ])
   ) {
     throw new InputError("结果里有不认识的字段");
@@ -190,6 +192,8 @@ export function parseResult(input: unknown): Result {
     throw new InputError("summary、error、session 最多 500 字");
   }
   if (!validUsage(result.usage)) throw new InputError("usage 要是对象，里面要是有限的非负数字");
+  if (result.sessionBlocked !== undefined && (result.sessionBlocked !== true || result.outcome !== "failed"))
+    throw new InputError("原会话阻塞回执无效");
   if (
     result.testBranchesPushed !== undefined &&
     (!Array.isArray(result.testBranchesPushed) ||

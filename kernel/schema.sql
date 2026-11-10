@@ -28,6 +28,7 @@ CREATE TABLE runs (
   cancel_at TEXT,
   resume TEXT,
   session TEXT,
+  session_blocked INTEGER,
   link TEXT,
   created_at TEXT NOT NULL,
   claimed_at TEXT,

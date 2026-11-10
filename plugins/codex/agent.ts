@@ -2,14 +2,25 @@
 // on disk, so a retry or an answer can go on in it, and the link opens it in the app.
 import { execFileSync } from "node:child_process";
 import { findProgram, tail, type Adapter } from "../../worker/agents.ts";
+import { codexHistory } from "./history.ts";
 
 const SANDBOX = { read: "read-only", edit: "workspace-write", full: "danger-full-access" };
+const READ_NETWORK = [
+  "--ignore-user-config",
+  "-c",
+  'default_permissions="loop-read-network"',
+  "-c",
+  'permissions.loop-read-network={extends=":read-only", network={enabled=true}}',
+  "-c",
+  'shell_environment_policy.inherit="core"',
+];
 const IN_THE_APP = [
   "/Applications/ChatGPT.app/Contents/Resources/codex-cli/CodexCLI.app/Contents/MacOS/codex",
   "/Applications/Codex.app/Contents/Resources/codex",
 ];
 
 export default {
+  history: codexHistory,
   command: (turn) => [
     findProgram("codex", () => IN_THE_APP),
     "exec",
@@ -19,8 +30,7 @@ export default {
     ...(turn.model ? ["-m", turn.model] : []),
     ...(turn.effort ? ["-c", `model_reasoning_effort="${turn.effort}"`] : []),
     // As config, because `codex exec resume` takes no -s.
-    "-c",
-    `sandbox_mode="${SANDBOX[turn.access]}"`,
+    ...(turn.access === "read" ? READ_NETWORK : ["-c", `sandbox_mode="${SANDBOX[turn.access]}"`]),
     ...(turn.access === "edit" && turn.writableRoots
       ? ["-c", `sandbox_workspace_write.writable_roots=${JSON.stringify(turn.writableRoots)}`]
       : []),

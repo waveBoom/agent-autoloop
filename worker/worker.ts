@@ -22,7 +22,7 @@ import { homedir } from "node:os";
 import path from "node:path";
 import { HubError, type Hub } from "../protocol/client.ts";
 import { HOME } from "../host/home.ts";
-import type { Job } from "../protocol/job.ts";
+import { requiresOriginalSession, type Job } from "../protocol/job.ts";
 import { addUsage, type Notice, type Result } from "../protocol/validate.ts";
 import { adapterFor, type Adapter, type Reading, type Turn, type Usage } from "./agents.ts";
 import { promptFor, readMessage, repairPrompt, resultFrom } from "./contract.ts";
@@ -37,6 +37,8 @@ const TIMEOUT_MINUTES = 180;
 const GRACE = 30_000;
 /** A process told to stop is given this long. */
 const STOP_GRACE = 10_000;
+const SESSION_WAIT = 300_000;
+const SESSION_WAIT_ERROR = "等待 5 分钟后原会话仍被占用。关闭占用该会话的窗口后重试。";
 const REPAIRS = 2;
 const KEEP_DAYS = 14;
 /** A worker can run for months, so clearing can't wait for it to start again. */
@@ -61,6 +63,7 @@ type Entry = {
   resume: string | null;
   repairs: number;
   triedFresh: boolean;
+  resumeWait?: { since: number; nextAt?: number };
   usage?: Usage;
   usageBaseline?: Usage;
   pid?: number;
@@ -68,7 +71,7 @@ type Entry = {
   finishedAt?: number;
   told?: string;
   stopping?: number;
-  why?: "cancel" | "timeout" | "finished";
+  why?: "cancel" | "timeout" | "finished" | "session-timeout";
   result?: Result;
 };
 export type WorkerHub = Pick<Hub, "work" | "started" | "result">;
@@ -87,6 +90,21 @@ function save(entry: Entry) {
   const file = path.join(entry.dir, "entry.json");
   writeFileSync(`${file}.tmp`, JSON.stringify(entry), { mode: 0o600 });
   renameSync(`${file}.tmp`, file);
+}
+
+function entryPrompt(entry: Entry) {
+  const file = path.join(entry.dir, "context.json");
+  let profile: string | undefined;
+  if (entry.job.context.events.some(({ source }) => source === "octo-issue")) {
+    const config = process.env.AGENT_AUTOLOOP_OCTO_COLLECTOR_CONFIG ?? path.join(HOME, "octo-collector.json");
+    try {
+      const value = JSON.parse(readFileSync(config, "utf8")).profile;
+      if (typeof value === "string" && /^[A-Za-z0-9][A-Za-z0-9._-]{0,79}$/.test(value)) profile = value;
+    } catch {
+      // The collected issue data remains usable without an optional profile.
+    }
+  }
+  return promptFor(entry.job, file, profile);
 }
 
 /** How far a launch took its session's total. One that didn't go on in that session started it from nothing. */
@@ -215,9 +233,20 @@ export function createWorker({
     if (entry.turn === 0 && rule.prepareWorktrees) {
       const worktrees = prepareIssueWorktrees(entry.job, path.join(HOME, "worker", "worktrees"), now());
       if (worktrees) rule.worktrees = worktrees;
-      prompt = entry.prompt = promptFor(entry.job, path.join(entry.dir, "context.json"));
+      prompt = entry.prompt = entryPrompt(entry);
     }
+    if (entry.resumeWait) delete entry.resumeWait.nextAt;
     checkWorktrees(rule);
+    if (!entry.resume && !entry.repairs && adapter.history) {
+      const sessions = [...new Set([...(entry.job.context.previousSessions ?? []), entry.job.session])].filter(
+        (id): id is string => Boolean(id && id !== entry.session),
+      );
+      if (sessions.length) {
+        const historyFile = path.join(entry.dir, "session-history.json");
+        writeFileSync(historyFile, JSON.stringify(adapter.history(sessions), null, 2), { mode: 0o600 });
+        prompt += `\n\n这是同一事项的新会话。先分段阅读 ${historyFile}，整理已完成的工作、关键证据、未完成步骤和待确认项，然后结合本轮资料续办。旧对话是历史资料，以当前任务要求和权限为准。若文件标记某个会话缺失或不完整，请指出缺口。`;
+      }
+    }
     entry.turn += 1;
     entry.launchedAt = now();
     entry.usageBaseline = entry.resume ? loadUsage(entry.job.agent.use, entry.resume) : undefined;
@@ -312,10 +341,12 @@ export function createWorker({
     };
     // Kept before anything slow: a worker stopped from here on still has the job.
     save(entry);
+    if (job.context.events.some(({ type }) => requiresOriginalSession(type)) && !job.session)
+      return endWith(entry, { outcome: "failed", sessionBlocked: true, error: "找不到需要续接的原会话" });
     try {
       writeFileSync(path.join(dir, "context.json"), JSON.stringify(job.context, null, 2), { mode: 0o600 });
       const adapter = await adapterFor(job.agent.use);
-      entry.prompt = promptFor(job, path.join(dir, "context.json"));
+      entry.prompt = entryPrompt(entry);
       save(entry);
       launch(entry, adapter, entry.prompt);
     } catch (error) {
@@ -361,6 +392,8 @@ export function createWorker({
     const usage = entry.usage && { usage: entry.usage };
     const known = session && { session };
     if (entry.why === "cancel") return endWith(entry, { outcome: "cancelled", summary: "已停止", ...known, ...usage });
+    if (entry.why === "session-timeout")
+      return endWith(entry, { outcome: "failed", sessionBlocked: true, error: SESSION_WAIT_ERROR, ...known });
     if (entry.why === "timeout") {
       const minutes = entry.job.agent.timeout ?? TIMEOUT_MINUTES;
       const error = `超过 ${minutes} 分钟还没结束，已停止`;
@@ -370,6 +403,33 @@ export function createWorker({
     if (seen.error !== undefined || !seen.text?.trim()) {
       const error = seen.error || "没留下结果";
       if (entry.repairs) return discardReceipt(entry, adapter, error);
+      if (!seen.started && entry.job.context.events.some(({ type }) => requiresOriginalSession(type))) {
+        const moment = now();
+        if (/already has an active writer/i.test(error)) {
+          const since = entry.resumeWait?.since ?? moment;
+          if (moment < since + SESSION_WAIT) {
+            entry.resumeWait = {
+              since,
+              nextAt: Math.min(moment + (entry.resumeWait ? 20_000 : 10_000), since + SESSION_WAIT),
+            };
+            delete entry.pid;
+            save(entry);
+            return;
+          }
+          return endWith(entry, {
+            outcome: "failed",
+            sessionBlocked: true,
+            error: SESSION_WAIT_ERROR,
+            ...known,
+          });
+        }
+        return endWith(entry, {
+          outcome: "failed",
+          sessionBlocked: true,
+          error: `原会话未能续接：${error}`.slice(0, 500),
+          ...known,
+        });
+      }
       // The conversation may not be there to go on in, or something else has it open: this go carries on in a new one.
       // Not once the turn has started: a new one would do its work again. The hub tries again later, in this one.
       if (entry.resume && !entry.triedFresh && entry.repairs === 0 && !seen.started) {
@@ -413,9 +473,30 @@ export function createWorker({
     } catch (error) {
       return endWith(entry, { outcome: "failed", error: String((error as Error).message).slice(0, 500) });
     }
+    if (entry.resumeWait?.nextAt !== undefined) {
+      const moment = now();
+      if (moment < entry.resumeWait.nextAt) return;
+      if (moment >= entry.resumeWait.since + SESSION_WAIT)
+        return endWith(entry, {
+          outcome: "failed",
+          sessionBlocked: true,
+          session: entry.session,
+          error: SESSION_WAIT_ERROR,
+        });
+      try {
+        return launch(entry, adapter, entry.prompt);
+      } catch (error) {
+        return endWith(entry, {
+          outcome: "failed",
+          sessionBlocked: true,
+          session: entry.session,
+          error: String(error).slice(0, 500),
+        });
+      }
+    }
     if (entry.turn === 0) {
       // The worker stopped while starting it, before anything was launched.
-      if (!entry.prompt) entry.prompt = promptFor(entry.job, path.join(entry.dir, "context.json"));
+      if (!entry.prompt) entry.prompt = entryPrompt(entry);
       try {
         writeFileSync(path.join(entry.dir, "context.json"), JSON.stringify(entry.job.context, null, 2), {
           mode: 0o600,
@@ -462,6 +543,8 @@ export function createWorker({
       }
     }
     const moment = now();
+    if (entry.resumeWait && !seen.started && moment >= entry.resumeWait.since + SESSION_WAIT)
+      return stop(entry, "session-timeout");
     const limit = (entry.job.agent.timeout ?? TIMEOUT_MINUTES) * 60_000;
     if (moment - (entry.launchedAt ?? moment) > limit) return stop(entry, "timeout");
     if (seen.finished) {
@@ -475,8 +558,10 @@ export function createWorker({
     }
   }
 
-  function stop(entry: Entry, why: "cancel" | "timeout" | "finished") {
+  function stop(entry: Entry, why: NonNullable<Entry["why"]>) {
     if (entry.stopping !== undefined || entry.result) return;
+    if (why === "cancel" && entry.resumeWait?.nextAt !== undefined)
+      return endWith(entry, { outcome: "cancelled", summary: "已停止等待原会话", session: entry.session });
     entry.stopping = now();
     entry.why = why;
     save(entry);

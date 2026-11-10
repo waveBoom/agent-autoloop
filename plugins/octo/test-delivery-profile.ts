@@ -1,4 +1,6 @@
-import { readFileSync } from "node:fs";
+import { existsSync, readFileSync } from "node:fs";
+import { homedir } from "node:os";
+import { join } from "node:path";
 
 function readUrl(value: unknown) {
   if (value === undefined) return;
@@ -40,4 +42,14 @@ export function readTestDeliveryProfile(file: string) {
     repositories: Object.fromEntries(configured),
     ...(requestUrl && { testRequest: { method: "POST" as const, url: requestUrl } }),
   };
+}
+
+export function configuredTestAddress(cwd?: string) {
+  if (!cwd) return;
+  const file = join(cwd.replace(/^~(?=\/)/, homedir()), "test-delivery.json");
+  if (!existsSync(file)) return;
+  const { testUrl, testRequest, repositories } = readTestDeliveryProfile(file);
+  return testRequest
+    ? `POST ${testRequest.url}`
+    : (testUrl ?? Object.values(repositories).find((repo) => repo.testUrl)?.testUrl);
 }

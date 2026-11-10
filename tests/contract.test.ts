@@ -88,6 +88,16 @@ test("the prompt mentions what this run is carrying on, and what it may emit", (
   assert.match(text, /feedback\.new/);
 });
 
+test("local Octo work uses collected data first and selects the configured profile for an independent read", () => {
+  const fixture = job();
+  fixture.context.events[0].source = "octo-issue";
+  const text = promptFor(fixture as any, "/tmp/ctx.json", "ad-dispatcher");
+  assert.match(text, /先用资料文件中已采集的 Issue 正文、评论和本人决定/);
+  assert.match(text, /octo-cli --profile ad-dispatcher/);
+  assert.match(text, /不要设置 OCTO_CREDENTIAL_MODE=task/);
+  assert.doesNotMatch(promptFor(job() as any, "/tmp/ctx.json", "ad-dispatcher"), /--profile ad-dispatcher/);
+});
+
 test("a block needing the owner is handed off without restarting completed work", () => {
   const text = promptFor(job() as any, "/tmp/ctx.json");
   assert.doesNotMatch(text, /工具或环境挡住了、没能处理：写“没跑成/);

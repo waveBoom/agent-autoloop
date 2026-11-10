@@ -115,8 +115,8 @@ export function gatewayIntake(
         if (!file) return;
         const rules = parseRules(readFileSync(file, "utf8"), Date.now(), "Asia/Shanghai");
         const matches = issueRouteCandidates(rules, "", content);
-        const rule = matches.length === 1 ? rules.rules.find((item) => item.name === matches[0]) : undefined;
-        return rule?.aliases?.[0] ?? rule?.name;
+        if (matches.length)
+          return matches.map((name) => rules.rules.find((rule) => rule.name === name)?.aliases?.[0] ?? name).join("、");
       },
       summarize: (selected) => summarize(selected, turn),
       async create({ draft, channel, message, reference, assignee }) {
@@ -257,6 +257,10 @@ export async function handleGatewayIntake(
             /^\/fleet\/[^/]+\/issues\/[A-Za-z][A-Za-z0-9_-]*-\d+\/?$/.test(url.pathname)));
       return [
         `${result.label}：${result.publicState}`,
+        ...(result.projects ?? []).map(
+          ({ rule, state, latestProgress }) =>
+            `${rule} · ${state}${latestProgress ? `（${latestProgress.replace(/\s+/g, " ")}）` : ""}`,
+        ),
         ...(result.latestProgress ? [`最新进展：${result.latestProgress.replace(/\s+/g, " ")}`] : []),
         ...steps,
         ...(showUrl ? [url.href] : []),

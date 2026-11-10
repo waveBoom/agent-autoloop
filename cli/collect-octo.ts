@@ -1,5 +1,5 @@
 import { execFile } from "node:child_process";
-import { randomUUID } from "node:crypto";
+import { createHash, randomUUID } from "node:crypto";
 import { existsSync, mkdirSync, readFileSync, renameSync, writeFileSync } from "node:fs";
 import { isAbsolute, join, resolve } from "node:path";
 import { DatabaseSync } from "node:sqlite";
@@ -23,10 +23,9 @@ const uuid = /^[a-f0-9]{8}(?:-[a-f0-9]{4}){3}-[a-f0-9]{12}$/i;
 const run = promisify(execFile);
 type Scope = { workspaceId: string; assigneeUid: string; hubUrl: string };
 type Route = { rule: string; source: string };
-type Tracked = {
-  created: boolean;
-  comments: string[];
-  route?: Route;
+type RouteProgress = { created: boolean; comments: string[]; route?: Route };
+type Tracked = RouteProgress & {
+  branches?: RouteProgress[];
   historical?: boolean;
   manuallyAdmitted?: boolean;
 };
@@ -137,23 +136,25 @@ export async function collectOcto(prior: OctoState | undefined, input: Input) {
       (tracked.historical || Date.parse(task.created_at) <= state.baselineAt)
     )
       continue;
-    if (input.selectedRule && tracked.route && tracked.route.rule !== input.selectedRule) {
-      const aliases = routeCandidates(rules, task.title, input.selectedRule);
-      if (aliases.length !== 1 || aliases[0] !== tracked.route.rule)
-        throw new Error("指定规则与该 Issue 已保存的归属不符");
-    }
-    const requested = input.selectedRule ?? (Object.hasOwn(routes, id) ? routes[id] : undefined);
-    const candidates = tracked.route
-      ? [tracked.route.rule]
-      : input.selectedRule && rules.rules.some((item) => item.name === input.selectedRule)
-        ? [input.selectedRule]
-        : requested
-          ? routeCandidates(rules, "", requested)
-          : issueRouteCandidates(rules, task.title, task.description);
-    const rule = candidates.length === 1 ? rules.rules.find((item) => item.name === candidates[0]) : undefined;
-    if (!rule || !eventRule(rule) || !rule.parallel || (tracked.route && tracked.route.source !== rule.when.source)) {
+    const saved = tracked.branches ?? (tracked.route ? [tracked] : undefined);
+    const explicit = input.selectedRule;
+    const requested = explicit ?? (Object.hasOwn(routes, id) ? routes[id] : undefined);
+    const requestedRules =
+      requested === undefined
+        ? []
+        : rules.rules.some((item) => item.name === requested)
+          ? [requested]
+          : routeCandidates(rules, "", requested);
+    const candidates = saved
+      ? saved.map(({ route }) => route!.rule)
+      : requested !== undefined
+        ? requestedRules
+        : issueRouteCandidates(rules, task.title, task.description);
+    if (explicit && saved && (requestedRules.length !== 1 || !candidates.includes(requestedRules[0])))
+      throw new Error("指定规则与该 Issue 已保存的归属不符");
+    if (!candidates.length || (requested !== undefined && !saved && candidates.length !== 1)) {
       pending.push({ task: id, candidates, reason: "需要确认规则归属" });
-      if (!tracked.route && !requested && candidates.length !== 1) {
+      if (!saved && requested === undefined) {
         try {
           await input.notifyClarification?.(task);
         } catch {
@@ -162,47 +163,71 @@ export async function collectOcto(prior: OctoState | undefined, input: Input) {
       }
       continue;
     }
-    const source = rule.when.source;
-    const types = octoTypes(rule.when.types);
-    if (
-      !types ||
-      !Object.values(types).every((type) => {
-        const matches = matching(rules, source, type);
-        return matches.length === 1 && matches[0].name === rule.name;
-      })
-    ) {
-      pending.push({ task: id, candidates, reason: "创建与评论事件须各自唯一命中同一规则" });
-      continue;
+    const names = explicit && saved ? requestedRules : candidates;
+    const destinations = names.flatMap((name) => {
+      const rule = rules.rules.find((item) => item.name === name);
+      const progress = saved?.find(({ route }) => route?.rule === name);
+      if (
+        !rule ||
+        !eventRule(rule) ||
+        !rule.parallel ||
+        (progress?.route && progress.route.source !== rule.when.source)
+      ) {
+        pending.push({ task: id, candidates: [name], reason: "需要确认规则归属" });
+        return [];
+      }
+      const source = rule.when.source;
+      const types = octoTypes(rule.when.types);
+      if (
+        !types ||
+        !Object.values(types).every((type) => {
+          const matches = matching(rules, source, type);
+          return matches.length === 1 && matches[0].name === name;
+        })
+      ) {
+        pending.push({ task: id, candidates: [name], reason: "创建与评论事件须各自唯一命中同一规则" });
+        return [];
+      }
+      if (input.sourceReady && !input.sourceReady(source)) {
+        pending.push({ task: id, candidates: [name], reason: `缺少来源 ${source} 的 Hub 密钥` });
+        return [];
+      }
+      const route = { rule: name, source };
+      return [{ route, types, progress: progress ?? { route, created: false, comments: [] } }];
+    });
+    if (!saved && destinations.length !== names.length) continue;
+    if (!destinations.length) continue;
+    if (!saved) {
+      if (destinations.length === 1) {
+        tracked.route = destinations[0].route;
+        destinations[0].progress = tracked;
+      } else {
+        tracked.branches = destinations.map(({ progress }) => progress);
+      }
     }
-    if (input.sourceReady && !input.sourceReady(source)) {
-      pending.push({ task: id, candidates, reason: `缺少来源 ${source} 的 Hub 密钥` });
-      continue;
+    if (input.selectedIssue) {
+      tracked.manuallyAdmitted = true;
+      delete tracked.historical;
     }
-    const route = { rule: rule.name, source };
-    input.onRoute?.(route);
-    if (!tracked.route) {
-      tracked.route = route;
-      state.tasks[id] = tracked;
-      input.save(state);
-    }
+    state.tasks[id] = tracked;
+    if (!saved || input.selectedIssue) input.save(state);
     const title = task.identifier ? `${task.identifier} ${task.title}` : task.title;
-    if (!tracked.created) {
+    const details = { subject, summary: clip(title, 200), link: issueUrl(task.url) };
+    const eventPrefix = ({ rule }: Route) =>
+      tracked.branches ? `${subject}:rule:${createHash("sha256").update(rule).digest("hex").slice(0, 24)}` : subject;
+    for (const { route, types, progress } of destinations) {
+      input.onRoute?.(route);
+      if (progress.created) continue;
       await input.emit(
         route,
         parseEvent({
-          id: `${subject}:created`,
-          subject,
+          ...details,
+          id: `${eventPrefix(route)}:created`,
           type: types.created,
-          summary: clip(title, 200),
           detail: clip(task.description, 4000),
-          link: issueUrl(task.url),
         }),
       );
-      tracked.created = true;
-      if (input.selectedIssue) {
-        tracked.manuallyAdmitted = true;
-        delete tracked.historical;
-      }
+      progress.created = true;
       input.save(state);
       created++;
     }
@@ -212,27 +237,27 @@ export async function collectOcto(prior: OctoState | undefined, input: Input) {
       noticeFailures.push(id);
     }
     if (input.selectedIssue) continue;
-    const seen = new Set(tracked.comments);
     const replies = (await input.comments(id))
       .filter((comment) => Date.parse(comment.created_at) >= state.baselineAt)
       .sort((a, b) => Date.parse(a.created_at) - Date.parse(b.created_at) || a.comment_id.localeCompare(b.comment_id));
-    for (const comment of replies) {
-      if (seen.has(comment.comment_id)) continue;
-      await input.emit(
-        route,
-        parseEvent({
-          id: `${subject}:comment:${comment.comment_id}`,
-          subject,
-          type: types.comment,
-          summary: clip(title, 200),
-          detail: clip(`新增评论：\n${comment.content}\n\n任务描述：\n${task.description}`, 4000),
-          link: issueUrl(task.url),
-        }),
-      );
-      seen.add(comment.comment_id);
-      tracked.comments.push(comment.comment_id);
-      input.save(state);
-      comments++;
+    for (const { route, types, progress } of destinations) {
+      const seen = new Set(progress.comments);
+      for (const comment of replies) {
+        if (seen.has(comment.comment_id)) continue;
+        await input.emit(
+          route,
+          parseEvent({
+            ...details,
+            id: `${eventPrefix(route)}:comment:${comment.comment_id}`,
+            type: types.comment,
+            detail: clip(`新增评论：\n${comment.content}\n\n任务描述：\n${task.description}`, 4000),
+          }),
+        );
+        seen.add(comment.comment_id);
+        progress.comments.push(comment.comment_id);
+        input.save(state);
+        comments++;
+      }
     }
   }
   return {
@@ -359,9 +384,10 @@ function requesterNotifier(dir: string, workspaceId: string, stateFile: string, 
     }
     using db = new DatabaseSync(intakeFile);
     db.exec("PRAGMA busy_timeout=3000; PRAGMA synchronous=FULL");
-    const existing = startNotification(db, task.task_id, route, task.identifier, task.url);
+    const existing = startNotification(db, task.task_id, route, task.identifier, task.url, undefined, task.title);
     const creator = existing ? undefined : await lookupCreator(task);
-    const notice = existing ?? startNotification(db, task.task_id, route, task.identifier, task.url, creator);
+    const notice =
+      existing ?? startNotification(db, task.task_id, route, task.identifier, task.url, creator, task.title);
     if (!notice) throw new Error("无法核实需求方");
     if (!notice.pending()) return;
     if (!(await transport.allowed(notice.sender))) throw new Error("需求方不在工作区或通知群");
@@ -401,7 +427,7 @@ function requesterNotifier(dir: string, workspaceId: string, stateFile: string, 
     if (!sender) throw new Error("找不到可核实的需求方");
     if (!(await transport.allowed(sender))) throw new Error("需求方不在工作区或通知群");
     const label = task.identifier && /^[A-Za-z0-9_-]{1,80}$/.test(task.identifier) ? task.identifier : task.task_id;
-    const notice = clarificationNotification(db, task.task_id, label, sender);
+    const notice = clarificationNotification(db, task.task_id, label, sender, task.title);
     await notice.send(() => transport.send(route.requesterChannel, notice.text, notice.sender));
   }
   return { started, clarification };
@@ -438,6 +464,7 @@ export async function collectOctoCommand(args = process.argv.slice(2)) {
       issue: { type: "string" },
       rule: { type: "string" },
       "env-file": { type: "string" },
+      "log-events": { type: "boolean" },
     },
   });
   if (!values.config)
@@ -538,6 +565,9 @@ export async function collectOctoCommand(args = process.argv.slice(2)) {
   };
   do {
     const triggerAtStart = values.watch ? readTrigger(triggerFile) : "";
+    const events: { rule: string; subject: string; type: string; title: string; hubEvent?: number; outcome: string }[] =
+      [];
+    let omittedEvents = 0;
     try {
       const now = Date.now();
       const rules = parseRules(readFileSync(config.rulesFile, "utf8"), now, "Asia/Shanghai");
@@ -601,7 +631,7 @@ export async function collectOctoCommand(args = process.argv.slice(2)) {
             issueUrl(template && !template.includes("{") ? template : undefined),
         };
       });
-      let previewRule: string | undefined;
+      const previewRules: string[] = [];
       const result = await collectOcto(state, {
         scope,
         rules,
@@ -617,7 +647,7 @@ export async function collectOctoCommand(args = process.argv.slice(2)) {
         onRoute:
           selected && values["dry-run"]
             ? (route) => {
-                previewRule = route.rule;
+                previewRules.push(route.rule);
               }
             : undefined,
         save: (next) => {
@@ -633,6 +663,19 @@ export async function collectOctoCommand(args = process.argv.slice(2)) {
         emit: async (route, event) => {
           if (values.baseline) throw new Error("建立基线时不能提交事件");
           if (values["dry-run"]) return;
+          const entry: (typeof events)[number] = {
+            rule: route.rule,
+            subject: event.subject,
+            type: event.type,
+            title: event.summary
+              .replace(/\b(?:bearer|token|password|api[_ -]?key)\s*[:= ]\s*\S+/gi, "[已隐藏]")
+              .replace(/\b(?:sk-|gh[pousr]_)[A-Za-z0-9_-]{16,}/g, "[已隐藏]"),
+            outcome: "未确认",
+          };
+          if (values["log-events"]) {
+            if (events.length < 150) events.push(entry);
+            else omittedEvents++;
+          }
           const key = sourceKey(route.source);
           if (!key) throw new Error(`缺少来源 ${route.source} 的 Hub 密钥`);
           const ack = await hubClient(scope.hubUrl, key).event(event);
@@ -644,11 +687,22 @@ export async function collectOctoCommand(args = process.argv.slice(2)) {
             ack.routed[0] !== route.rule
           )
             throw new Error("Hub 回执的规则归属与采集配置不一致，请核对运行中的规则");
+          entry.hubEvent = ack.event;
+          entry.outcome = ack.duplicate ? "重复事件" : "已接收";
         },
       });
-      console.log(JSON.stringify(previewRule ? { ...result, rule: previewRule } : result));
+      console.log(
+        JSON.stringify(
+          previewRules.length
+            ? { ...result, rules: previewRules, ...(previewRules.length === 1 && { rule: previewRules[0] }) }
+            : values["log-events"]
+              ? { ...result, events, omittedEvents }
+              : result,
+        ),
+      );
       if (selected && result.pending.length) process.exitCode = 1;
     } catch (error) {
+      if (values["log-events"]) console.log(JSON.stringify({ events, omittedEvents }));
       if (!values.watch) throw error;
       console.error((error as Error).message);
     }

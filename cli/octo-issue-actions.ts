@@ -1,5 +1,4 @@
-import { existsSync, readFileSync } from "node:fs";
-import { homedir } from "node:os";
+import { readFileSync } from "node:fs";
 import { dirname, join } from "node:path";
 import { DatabaseSync } from "node:sqlite";
 import { readConfig } from "../host/config.ts";
@@ -9,7 +8,7 @@ import { parseRules } from "../protocol/rules.ts";
 import { issueUrl, type ChatTurn } from "../plugins/octo/intake.ts";
 import { milestoneNotification } from "../plugins/octo/requester.ts";
 import { readRequesterRoute, requesterDelivery } from "../plugins/octo/requester-delivery.ts";
-import { readTestDeliveryProfile } from "../plugins/octo/test-delivery-profile.ts";
+import { configuredTestAddress } from "../plugins/octo/test-delivery-profile.ts";
 
 export const issueActionCommand = /^\/(通知|完成)(?:\s|$)/;
 
@@ -18,6 +17,7 @@ export async function octoIssueAction(
   args: string[],
   gateway?: { dir: string; turn: ChatTurn },
   approvedStageAt?: string,
+  requestedRule?: string,
 ) {
   const config = readConfig();
   const channel = config.channels?.octo;
@@ -38,7 +38,11 @@ export async function octoIssueAction(
   const stage =
     value === "test" || value === "提测" ? "test" : value === "release" || value === "需求上线" ? "release" : undefined;
   const manualTest = action === "notify" && stage === "test" && rest.length === 1;
-  const manualAddress = manualTest && rest[0].length <= 500 ? issueUrl(rest[0]) : undefined;
+  const suppliedAddress = manualTest ? rest[0] : "";
+  const postRequest = suppliedAddress.startsWith("POST ");
+  const manualUrl =
+    suppliedAddress.length <= 500 ? issueUrl(postRequest ? suppliedAddress.slice(5) : suppliedAddress) : undefined;
+  const manualAddress = manualUrl && (postRequest ? `POST ${manualUrl}` : manualUrl);
   if (manualTest && !manualAddress) throw new Error("请输入有效的 HTTPS 测试环境地址");
   if (
     !label ||
@@ -56,19 +60,23 @@ export async function octoIssueAction(
   const rows = hub
     .prepare(
       `
-    SELECT DISTINCT json_extract(r.data,'$.rule') AS rule, json_extract(r.data,'$.lane') AS subject,
-      json_extract(e.data,'$.link') AS link
+    SELECT json_extract(r.data,'$.rule') AS rule, json_extract(r.data,'$.lane') AS subject,
+      json_extract(e.data,'$.link') AS link, json_extract(e.data,'$.summary') AS summary,
+      MIN(json_extract(e.data,'$.id')) AS first_event
     FROM projections e JOIN projections r ON r.collection='runs'
       AND json_extract(r.data,'$.lane')=json_extract(e.data,'$.subject')
     WHERE e.collection='events' AND json_extract(e.data,'$.source')='octo-issue'
       AND json_extract(e.data,'$.type') LIKE '%.created'
       AND substr(json_extract(e.data,'$.subject'),1,length(?))=?
       AND upper(substr(json_extract(e.data,'$.summary') || ' ',1,length(?) + 1))=?
+    GROUP BY rule, subject
   `,
     )
     .all(prefix, prefix, label, label + " ");
-  const row = rows[0];
-  if (rows.length !== 1 || typeof row.rule !== "string" || typeof row.subject !== "string")
+  const matched = requestedRule === undefined ? rows : rows.filter((row) => row.rule === requestedRule);
+  if (matched.length > 1) throw new Error("此 Issue 有多条执行线，请在看板打开对应项目再操作");
+  const row = matched[0];
+  if (!row || typeof row.rule !== "string" || typeof row.subject !== "string")
     throw new Error("Hub 中找不到唯一的 Issue 和规则归属。");
   const { rule, subject } = row;
   const owner = hubClient(config.url, config.owner);
@@ -116,13 +124,7 @@ export async function octoIssueAction(
     const cwd = parseRules(readFileSync(RULES_FILE, "utf8"), Date.now(), "Asia/Shanghai").rules.find(
       (item) => item.name === rule,
     )?.cwd;
-    const file = cwd && join(cwd.replace(/^~(?=\/)/, homedir()), "test-delivery.json");
-    if (file && existsSync(file)) {
-      const { testUrl, testRequest, repositories } = readTestDeliveryProfile(file);
-      testAddress = testRequest
-        ? `POST ${testRequest.url}`
-        : (testUrl ?? Object.values(repositories).find((repo) => repo.testUrl)?.testUrl);
-    }
+    testAddress = configuredTestAddress(cwd);
   }
   using db = new DatabaseSync(join(dir, "data", "intake.sqlite"));
   db.exec("PRAGMA busy_timeout=3000");
@@ -132,8 +134,10 @@ export async function octoIssueAction(
       id: subject.slice(prefix.length),
       workspace: route.local.workspaceId,
       label,
+      title: typeof row.summary === "string" ? row.summary.slice(label.length + 1) : undefined,
       url: issueUrl(row.link),
       cycle,
+      ...(rows.length > 1 && { project: rule }),
       ...(stage === "test" && { version: current.deployment?.version }),
     },
     stage!,

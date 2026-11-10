@@ -5,7 +5,7 @@ import { test } from "node:test";
 import { parseRules } from "../protocol/rules.ts";
 import { World } from "../sim/world.ts";
 
-test("App handoff pauses queued work and closes only the linked card on return", () => {
+test("App handoff pauses work and lets the resumed Agent resolve only verified task cards", () => {
   const world = new World();
   const issue = { rule: "one", subject: "issue-1" };
   const update = (action: string, detail: object) => world.call("issueDisposition", { ...issue, action, ...detail });
@@ -22,7 +22,7 @@ test("App handoff pauses queued work and closes only the linked card on return",
         { key: "other", title: "独立确认", text: "请选择", options: ["继续", "取消"] },
       ],
     });
-    update("app-handoff", { run: first.run, card: 1 });
+    update("app-handoff", { run: first.run });
     const key = `issue:${JSON.stringify([issue.rule, issue.subject])}`;
     const handoff = world.view.get("config", key)?.appHandoff.id;
     world.call("ingest", "app", { id: "while-in-app", type: "one", subject: issue.subject });
@@ -35,19 +35,61 @@ test("App handoff pauses queued work and closes only the linked card on return",
     );
     assert.equal(claim("paused"), null);
     assert.equal(world.view.get("cards", 1)?.state, "open");
-    update("app-return", { handoff, reason: "已复现，请核对日志" });
+    const records = world.view.get("config", key)?.localRecords;
+    update("add-local-record", { source: "manual", reason: "只留在看板" });
+    update("edit-local-record", {
+      record: records[0].id,
+      expectedText: "已复现",
+      expectedEditedAt: null,
+      reason: "已复现，请核对日志",
+    });
+    update("app-return", { handoff, records: [records[0].id] });
     assert.equal(world.view.get("config", key)?.appResult.notes.length, 2);
     assert.throws(() => update("app-return", { handoff, reason: "重复提交" }), /已变化/);
-    assert.equal(world.view.get("cards", 1)?.state, "closed");
+    assert.equal(world.view.get("cards", 1)?.state, "open");
     assert.equal(world.view.get("cards", 2)?.state, "open");
-    const continued = claim("returned");
+    const blocked = claim("returned");
+    world.finish(blocked.run, {
+      outcome: "failed",
+      session: "app-session",
+      sessionBlocked: true,
+      error: "原会话仍被占用",
+    });
+    assert.equal(world.view.get("runs", blocked.run)?.session_blocked, true);
+    world.call("ingest", "app", { id: "while-blocked", type: "one", subject: issue.subject });
+    assert.equal(claim("blocked"), null);
+    world.call("retrySession", blocked.run);
+    const continued = claim("retry");
+    assert.equal(continued.run, blocked.run);
     assert.equal(continued.session, "app-session");
+    assert.deepEqual(
+      continued.context.open.map(({ card }: { card: number }) => card),
+      [1, 2],
+    );
     assert.deepEqual(
       continued.context.events.map(({ id, detail }: { id: string; detail: string }) => [id, detail]),
       [
         ["while-in-app", ""],
         [`app-handoff:${handoff}`, "已复现，请核对日志"],
+        ["while-blocked", ""],
       ],
+    );
+    world.finish(continued.run, {
+      outcome: "done",
+      resolve: [{ card: 1, reason: "已根据桌面操作结果核实复现" }],
+      ask: [{ key: "logs", title: "确认日志时段", text: "请选择", options: ["上午", "下午"] }],
+    });
+    assert.equal(world.view.get("cards", 1)?.state, "closed");
+    assert.equal(world.view.get("cards", 2)?.state, "open");
+    assert.equal(world.view.get("cards", 3)?.state, "open");
+    world.call("retrySession", continued.run);
+    assert.throws(() => world.call("retrySession", continued.run), /还有未结束/);
+    const latestRetry = claim("retry-latest");
+    assert.notEqual(latestRetry.run, continued.run);
+    assert.equal(latestRetry.session, "app-session");
+    assert.deepEqual(
+      latestRetry.context.events.map(({ type }: { type: string }) => type),
+      ["session.retry"],
     );
   } finally {
     world.view.close();
@@ -119,6 +161,7 @@ test("a comment queued during execution resumes the finished session after repla
     assert.equal(world.view.get("config", issueKey)?.stage, null);
     const followup = claim("followup");
     assert.equal(followup.session, "latest-session");
+    assert.deepEqual(followup.context.previousSessions, ["first-session", "latest-session"]);
     world.finish(followup.run, { outcome: "done", session: "latest-session" });
 
     config.agents.dev.worker = "w2";

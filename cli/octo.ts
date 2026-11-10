@@ -12,7 +12,11 @@ import { collectOctoCommand } from "./collect-octo.ts";
 export async function octoCommand(args: string[]) {
   const [action, ...rest] = args;
   if (action === "notify" || action === "complete") {
-    console.log(await octoIssueAction(action, rest));
+    const scoped = rest[0] === "--rule";
+    if (scoped && !rest[1]?.trim()) throw new Error("请指定规则名称");
+    console.log(
+      await octoIssueAction(action, scoped ? rest.slice(2) : rest, undefined, undefined, scoped ? rest[1] : undefined),
+    );
     return;
   }
   if (action === "deliver") return (await import("./deliver-octo-branch.ts")).deliverOctoBranch(rest);

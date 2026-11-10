@@ -21,7 +21,7 @@ export const workers = (view: View) =>
 
 /** What a worker's agents have on: runs in hand and runs ready to be claimed. */
 export function waitingOn(view: View, worker: string, now: number) {
-  const ready = (run: Row) => run.state === "queued" && Date.parse(run.not_before) <= now;
+  const ready = (run: Row) => run.state === "queued" && !run.session_blocked && Date.parse(run.not_before) <= now;
   return rows(view, "runs", { state: ["queued", "claimed"] }).filter(
     (run) => workerOf(view, run) === worker && (run.state === "claimed" || ready(run)),
   );
@@ -39,10 +39,23 @@ export function sourceOf(view: View, runId: number) {
 
 /** The cards a run may close: open before it was claimed, from the same source and group. */
 export function openInScope(view: View, run: Row) {
+  if (run.lane && run.claimed_at && eventsOf(view, run.id).some(({ type }) => type === "app.returned")) {
+    return rows(view, "cards", { state: "open", rule: run.rule, lane: run.lane }).filter(
+      (card) => card.created_at <= run.claimed_at,
+    );
+  }
   const source = sourceOf(view, run.id);
   if (!source || !run.claimed_at) return [];
   const inScope = (card: Row) => card.grp === run.grp && card.source === source && card.created_at <= run.claimed_at;
   return rows(view, "cards", { state: "open", grp: run.grp, source }).filter(inScope);
+}
+
+export function cardHistory(view: View, scope: { rule: string; lane: string } | { id: number } | { run_id: number }) {
+  return rows(view, "cards", { ...scope, kind: "ask", state: ["decided", "done", "closed"] }).sort(
+    (a, b) =>
+      (b.decided_at ?? b.closed_at ?? b.created_at).localeCompare(a.decided_at ?? a.closed_at ?? a.created_at) ||
+      b.id - a.id,
+  );
 }
 
 export function cardView(card: Row, env: Environment, ref: string | null = null, links = false) {
@@ -96,6 +109,19 @@ export function jobOf(view: View, run: Row, env: Environment): Job {
   const events = eventsOf(view, run.id);
   const eventIds = events.map((event) => event.id);
   const thread = { rule: run.rule, lane: run.lane };
+  const previousSessions = run.lane
+    ? [
+        ...new Set(
+          rows(view, "runs", { ...thread, agent: run.agent, session: { not: null } })
+            .filter(
+              (previous) =>
+                previous.id < run.id &&
+                configuration(view, previous.rules_version).agents[previous.agent]?.use === rules.agents[run.agent].use,
+            )
+            .map(({ session }) => session as string),
+        ),
+      ]
+    : [];
   const answers = rows(view, "cards", { ...thread, answer_event: eventIds });
   const approval =
     planApproval && eventIds.length === 1 ? answers.find((card) => card.plan_approval && card.choice === 0) : undefined;
@@ -107,6 +133,56 @@ export function jobOf(view: View, run: Row, env: Environment): Job {
     .flatMap((state) => rows(view, "cards", { ...thread, state }, 20, true))
     .sort((a, b) => b.id - a.id)
     .slice(0, 20);
+  const prior = run.lane
+    ? rows(view, "runs", { ...thread, state: ["done", "nothing", "cancelled"] }, 4, true).filter(
+        ({ id }) => id < run.id,
+      )
+    : [];
+  let continuity: Job["context"]["continuity"];
+  if (prior.length) {
+    const previousPlan = rows(
+      view,
+      "cards",
+      { ...thread, state: ["decided", "done"], plan_approval: 1, choice: 0 },
+      1,
+      true,
+    )[0];
+    const first = rows(view, "runs", thread, 1)[0];
+    const original = first && eventsOf(view, first.id).find(({ type }) => type.endsWith(".created"));
+    const recentInputs = new Map<number, Row>();
+    for (const previous of prior) {
+      for (const input of eventsOf(view, previous.id)) {
+        if (!eventIds.includes(input.id) && (input.type.endsWith(".comment") || input.type === "app.returned"))
+          recentInputs.set(input.id, input);
+      }
+    }
+    continuity = {
+      ...(original && { originalIssue: { summary: original.summary, detail: original.detail, link: original.link } }),
+      ...(previousPlan && {
+        previousPlan: {
+          card: previousPlan.id,
+          title: previousPlan.title,
+          text: previousPlan.text,
+          ...(previousPlan.repositories && { repositories: previousPlan.repositories }),
+          ...(previousPlan.answer && { note: previousPlan.answer }),
+        },
+      }),
+      recentRuns: prior.map(({ id, state, summary, error }) => ({ run: id, state, summary: summary || error || "" })),
+      recentInputs: [...recentInputs.values()]
+        .sort((a, b) => b.id - a.id)
+        .slice(0, 3)
+        .map(({ type, summary, detail }) => ({ type, summary, detail })),
+      recentDecisions: decided
+        .filter((card) => !eventIds.includes(card.answer_event))
+        .slice(0, 4)
+        .map(({ id, title, choice, answer, options }) => ({
+          card: id,
+          title,
+          choice: choice == null ? null : (JSON.parse(options)[choice] ?? null),
+          note: answer,
+        })),
+    };
+  }
   const timerView = (timer: Row) => ({ key: timer.key, about: timer.about, at: timer.at });
   return {
     run: run.id,
@@ -123,13 +199,19 @@ export function jobOf(view: View, run: Row, env: Environment): Job {
       ...(planApproval && { planApproval }),
       ...(prepareWorktrees && { prepareWorktrees }),
     },
-    agent: { ...rules.agents[run.agent], id: run.agent, ...(planApproval && !approvedPlan && { access: "read" }) },
-    session: run.session ?? run.resume,
+    agent: {
+      ...rules.agents[run.agent],
+      id: run.agent,
+      ...(planApproval && !approvedPlan && rules.agents[run.agent].access !== "full" && { access: "read" }),
+    },
+    session: run.pinned_session ?? run.session ?? run.resume,
     askFirst: rules.askFirst,
     context: {
       ...(approvedPlan && { approvedPlan }),
       ...(prepareWorktrees && { issueSubject: run.lane }),
       ...(approvedPlan && approval?.repositories && { approvedRepositories: approval.repositories }),
+      ...(continuity && { continuity }),
+      ...(previousSessions.length && { previousSessions }),
       events: events.map(({ key: id, source, type, subject, summary, detail, link, received_at: receivedAt, hops }) => {
         const sourceName = rules.sources[source]?.name ?? source;
         return { id, source, sourceName, type, subject, summary, detail, link, receivedAt, hops: hops ?? 0 };
@@ -139,11 +221,12 @@ export function jobOf(view: View, run: Row, env: Environment): Job {
       }),
       timers: timers.filter((timer) => eventIds.includes(timer.event_id)).map(timerView),
       waiting: waiting.sort((a, b) => a.at.localeCompare(b.at)).map(timerView),
-      open: openInScope(view, run).map(({ id, title, text, created_at }) => ({
+      open: openInScope(view, run).map(({ id, title, text, created_at, plan_approval, key }) => ({
         card: id,
         title,
         text,
         at: created_at,
+        ...(plan_approval || key.startsWith("test-review:") ? { requiresApproval: true } : {}),
       })),
       decided: decided
         .filter((card) => !answers.some((answer) => answer.id === card.id))

@@ -195,7 +195,7 @@ test("baseline, stable routing, scoped filtering and lost acknowledgements", asy
   comments.push({ comment_id: "new-comment", content: "新评论", created_at: "2026-11-09T00:01:00Z" });
   await poll([task("new", "tvm", "blocked")]);
   assert.equal(sent.length, 2);
-  await poll([task("new", "tvm"), task("ambiguous", "adm tvm")]);
+  await poll([task("new", "tvm"), task("ambiguous", "未指明项目")]);
   assert.deepEqual(
     sent.map(([source, , type]) => [source, type]),
     [
@@ -248,27 +248,42 @@ test("one Octo source uses distinct event types for each project rule", async ()
       when: { source: "octo-issue", types: [`task.${rule.name}.created`, `task.${rule.name}.comment`] },
     })),
   };
-  const sent: [string, string][] = [];
-  const result = await collectOcto(
-    { version: 1, scope, baselineAt: Date.parse("2026-11-09T00:00:00Z"), tasks: {} },
-    {
+  const sent: [string, string, string][] = [];
+  let state: OctoState = { version: 1, scope, baselineAt: Date.parse("2026-11-09T00:00:00Z"), tasks: {} };
+  let fail = true;
+  const poll = () =>
+    collectOcto(state, {
       scope,
       rules: shared,
-      tasks: [task("one", "adm"), task("two", "tvm")],
+      tasks: [task("one", "adm tvm")],
       routes: {},
       now: 0,
       comments: async () => [{ comment_id: "reply", content: "补充", created_at: "2026-11-09T01:00:00Z" }],
-      save: () => {},
-      emit: async (route, event) => {
-        sent.push([route.source, event.type]);
+      save: (next) => {
+        state = structuredClone(next);
       },
-    },
-  );
+      emit: async (route, event) => {
+        assert.equal(event.subject, "loop:workspace:one");
+        sent.push([route.source, event.type, event.id]);
+        if (fail && route.rule === "tvm") throw new Error("lost response");
+      },
+    });
+  await assert.rejects(poll(), /lost response/);
+  fail = false;
+  const result = await poll();
+  await poll();
   assert.deepEqual(result.pending, []);
-  assert.deepEqual(sent, [
-    ["octo-issue", "task.adm.created"],
-    ["octo-issue", "task.adm.comment"],
-    ["octo-issue", "task.tvm.created"],
-    ["octo-issue", "task.tvm.comment"],
-  ]);
+  assert.deepEqual(
+    sent.map(([source, type]) => [source, type]),
+    [
+      ["octo-issue", "task.adm.created"],
+      ["octo-issue", "task.tvm.created"],
+      ["octo-issue", "task.tvm.created"],
+      ["octo-issue", "task.adm.comment"],
+      ["octo-issue", "task.tvm.comment"],
+    ],
+  );
+  assert.notEqual(sent[0][2], sent[1][2]);
+  assert.equal(sent[1][2], sent[2][2]);
+  assert.notEqual(sent[3][2], sent[4][2]);
 });

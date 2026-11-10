@@ -1,9 +1,35 @@
-// Failure mode: an owner client cannot associate an open card with its issue after the proposing run leaves the page.
+// Failure modes: an owner client loses a card's issue or mistakes a blocked session for ordinary queued work.
 import assert from "node:assert/strict";
 import { test } from "node:test";
 import { stateOf } from "../kernel/state.ts";
 import { cardView } from "../kernel/query.ts";
 import { rules, World } from "../sim/world.ts";
+import { setup } from "./helpers.ts";
+import { cardHistory } from "../kernel/query.ts";
+
+test("the owner snapshot exposes blocked original sessions and clears them on retry", async () => {
+  setup("dashboard-session-blocked");
+  const hub = await import("../host/runtime.ts");
+  try {
+    hub.execute("rules", [rules], Date.now());
+    hub.ingest("app", { id: "original", type: "one", subject: "issue-1" });
+    const original = hub.claimNext("w1", "original")!;
+    hub.started(original.run, original.token, {
+      session: "original-session",
+      link: "codex://threads/original-session",
+    });
+    hub.finish(original.run, original.token, { outcome: "done" });
+    hub.execute("retrySession", [original.run], Date.now());
+    const retry = hub.claimNext("w1", "retry")!;
+    hub.finish(retry.run, retry.token, { outcome: "failed", sessionBlocked: true, error: "原会话仍被占用" });
+    assert.equal(hub.stateOf().runs.find(({ id }) => id === retry.run)?.sessionBlocked, true);
+    hub.execute("retrySession", [retry.run], Date.now());
+    assert.equal(hub.stateOf().runs.find(({ id }) => id === retry.run)?.sessionBlocked, false);
+    assert.equal(hub.claimNext("w1", "after-block")?.session, "original-session");
+  } finally {
+    hub.db.close();
+  }
+});
 
 test("owner can archive and close an independent approval without creating a run", () => {
   const world = new World();
@@ -18,6 +44,10 @@ test("owner can archive and close an independent approval without creating a run
     const target = { kind: "card", id: card };
     world.call("issueDisposition", { target, action: "archive" });
     world.call("issueDisposition", { target, action: "close", reason: "演练结束" });
+    assert.deepEqual(
+      cardHistory(world.view, { id: card }).map(({ id, state, result }) => [id, state, result]),
+      [[card, "closed", "演练结束"]],
+    );
     world.restart();
     assert.equal(world.view.get("cards", card)?.state, "closed");
     assert.equal(world.view.get("cards", card)?.answer_event, null);

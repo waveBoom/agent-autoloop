@@ -3,7 +3,7 @@ import { cardPage, PAGE_HEADERS, wordsPage } from "./card-page.ts";
 import { whose, type Environment } from "./credentials.ts";
 import { AuthError, Conflict, InputError, NotFound } from "./errors.ts";
 import type { Row, View } from "./evolve.ts";
-import { agentsOf, cancels, cardView, configuration } from "./query.ts";
+import { agentsOf, cancels, cardHistory, cardView, configuration } from "./query.ts";
 
 export type Services = {
   now(): number;
@@ -17,7 +17,7 @@ export type Services = {
   wait(until: number, signal: AbortSignal): Promise<void>;
   stream(after: number, signal: AbortSignal, key: string): ReadableStream;
   adapt(source: string, headers: Headers, body: string): Promise<unknown[]>;
-  notifyApprovedTest?(issue: string, stageAt: string): void;
+  notifyApprovedTest?(issue: string, stageAt: string, rule: string): void;
 };
 
 const MAX_BODY = 1024 * 1024;
@@ -184,13 +184,13 @@ async function cardAction(call: Call, id: number, action: string) {
   }
   if (action === "answer") {
     const who = channel ? { by: given?.by, ref: given?.ref, channel } : { by: "本人" };
-    const { notifyIssue, notifyStageAt, ...result } = act(call, "answer", id, {
+    const { notifyIssue, notifyStageAt, notifyRule, ...result } = act(call, "answer", id, {
       choice: given?.choice,
       text: given?.text,
       ...who,
     });
     if (!notifyIssue || !call.services.notifyApprovedTest) return json(result);
-    call.services.notifyApprovedTest(notifyIssue, notifyStageAt);
+    call.services.notifyApprovedTest(notifyIssue, notifyStageAt, notifyRule);
     return json({ ...result, notificationQueued: true });
   }
   if (!Number.isInteger(given?.version)) throw new InputError("要说明是哪个版本");
@@ -213,6 +213,27 @@ function stream(call: Call) {
   if (!/^\d+$/.test(after) || !Number.isSafeInteger(Number(after))) throw new InputError("日志序号不正确");
   const headers = { "content-type": "text/event-stream", ...NO_STORE, "x-accel-buffering": "no" };
   return new Response(services.stream(Number(after), request.signal, token), { headers });
+}
+
+function history(call: Call) {
+  requireKey(call, "owner");
+  const params = call.url.searchParams;
+  const rule = params.get("rule");
+  const lane = params.get("subject");
+  const target = params.get("target");
+  const id = params.get("id") ?? "";
+  const scope =
+    rule && lane
+      ? { rule, lane }
+      : POSITIVE_ID.test(id) && Number.isSafeInteger(Number(id))
+        ? target === "card"
+          ? { id: Number(id) }
+          : target === "run"
+            ? { run_id: Number(id) }
+            : undefined
+        : undefined;
+  if (!scope) throw new InputError("请指定事项或轮次、卡片编号");
+  return json(cardHistory(call.view, scope).map((card) => cardView(card, call.services.environment)));
 }
 
 async function route(call: Call): Promise<Response> {
@@ -245,13 +266,14 @@ async function route(call: Call): Promise<Response> {
     return json(act(call, "issueDisposition", await readJson(request)));
   }
   if (method === "GET" && path === "/v1/work") return work(call);
-  const [, runPart, action] = /^\/v1\/runs\/([1-9][0-9]*)\/(started|result|cancel|why)$/.exec(path) ?? [];
+  const [, runPart, action] = /^\/v1\/runs\/([1-9][0-9]*)\/(started|result|cancel|retry|why)$/.exec(path) ?? [];
   const runId = Number(runPart);
   if (method === "GET" && action === "why") {
     requireKey(call, "owner");
     return json(services.why(runId));
   }
   if (method === "POST" && action === "cancel") return ownerAct(call, "cancel", runId);
+  if (method === "POST" && action === "retry") return ownerAct(call, "retrySession", runId);
   if (method === "POST" && action === "started") {
     act(call, "started", runId, token, await readJson(request));
     return json({ ok: true });
@@ -261,6 +283,7 @@ async function route(call: Call): Promise<Response> {
   const card = /^\/v1\/cards\/([1-9][0-9]*)\/(delivered|failed|answer|resolve)$/.exec(path);
   if (method === "POST" && card) return cardAction(call, Number(card[1]), card[2]);
   if (method === "GET" && path === "/v1/state") return state(call);
+  if (method === "GET" && path === "/v1/cards/history") return history(call);
   if (method === "GET" && path === "/v1/stream") return stream(call);
   return json({ error: "没有这个地址" }, 404);
 }

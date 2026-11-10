@@ -5,6 +5,48 @@ import { createHandler } from "../kernel/http.ts";
 import { digest } from "../kernel/credentials.ts";
 import { environment, World } from "../sim/world.ts";
 
+test("Full Access preserves the plan gate while using the configured runtime permissions", () => {
+  const world = new World();
+  try {
+    world.call(
+      "rules",
+      parseRules(
+        JSON.stringify({
+          sources: { app: { name: "来源" } },
+          agents: { dev: { name: "开发", worker: "w1", use: "codex", access: "full" } },
+          rules: [
+            {
+              name: "开发",
+              when: { source: "app", types: ["task.created"] },
+              to: "dev",
+              cwd: "/work",
+              prompt: "处理",
+              parallel: 1,
+              planApproval: true,
+            },
+          ],
+        }),
+        0,
+        "UTC",
+      ),
+    );
+    world.call("ingest", "app", { id: "created", type: "task.created", subject: "issue-1" });
+    const planning = world.call("claimNext", "w1", "planning");
+    assert.equal(planning.agent.access, "full");
+    assert.equal(planning.context.approvedPlan, undefined);
+    world.finish(planning.run, {
+      outcome: "done",
+      ask: [{ key: "development-plan", title: "方案", text: "修改入口", options: ["确认方案和范围", "退回修改"] }],
+    });
+    world.call("answer", 1, { by: "本人", choice: 0 });
+    const coding = world.call("claimNext", "w1", "coding");
+    assert.equal(coding.agent.access, "full");
+    assert.equal(coding.context.approvedPlan, "修改入口");
+  } finally {
+    world.view.close();
+  }
+});
+
 test("Octo business stages require deployment, confirmation and a notification receipt", async () => {
   const world = new World();
   const subject = "loop:adm:task-1";
@@ -110,7 +152,7 @@ test("Octo business stages require deployment, confirmation and a notification r
     assert.deepEqual(await (await submit()).json(), { changed: true, state: "closed", notificationQueued: true });
     assert.deepEqual(await (await submit()).json(), { changed: false, state: "closed" });
     assert.equal(stage()?.stage, "test_approved");
-    assert.deepEqual(notifications, [["ADM-1", stage()?.stageAt]]);
+    assert.deepEqual(notifications, [["ADM-1", stage()?.stageAt, rule]]);
     record("test-notified", { receipt: "123", expectedStageAt: stage()?.stageAt });
     world.restart();
     assert.equal(stage()?.stageLabel, "已提测");
@@ -126,6 +168,10 @@ test("Octo business stages require deployment, confirmation and a notification r
     assert.equal(world.view.get("cards", returned)?.answer, "补一个边界用例");
     const resumed = world.call("claimNext", "w1", "returned");
     assert.equal(resumed.agent.access, "read");
+    assert.equal(resumed.context.approvedPlan, undefined);
+    assert.equal(resumed.context.continuity.previousPlan.card, 1);
+    assert.equal(resumed.context.continuity.previousPlan.text, "修改入口");
+    assert.equal(resumed.context.continuity.originalIssue.summary, "ADM-1 示例任务");
   } finally {
     world.view.close();
   }

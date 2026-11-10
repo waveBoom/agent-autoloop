@@ -14,18 +14,20 @@ import {
 
 test("milestone notices identify the verified requester and deduplicate by stage and feedback cycle", async () => {
   using db = new DatabaseSync(":memory:");
-  const issue = { id: "uuid", workspace: "adm", label: "ADM-256", cycle: 1 };
+  const issue = { id: "uuid", workspace: "adm", label: "ADM-256", title: "调整日报导出", cycle: 1 };
   rememberObservedRequester(db, { workspace: issue.workspace, issue: issue.id, sender: "creator" });
   const route = { intakeChannel: "intake", requesterChannel: "notify" };
   const notice = milestoneNotification(db, issue, "test", route, "https://example.test/");
   assert.equal(notice.sender, "creator");
   assert.match(notice.text, /可以开始测试[\s\S]+测试地址/);
+  assert.match(notice.text, /Issue 标题：调整日报导出/);
   let sends = 0;
   const send = async () => String(++sends);
   assert.equal(await notice.send(send), "1");
   assert.equal(await notice.send(send), "1");
   const release = milestoneNotification(db, issue, "release", route);
   assert.match(release.text, /需求已上线/);
+  assert.match(release.text, /Issue 标题：调整日报导出/);
   assert.equal(await release.send(send), "2");
   assert.equal(await milestoneNotification(db, { ...issue, cycle: 2 }, "test", route).send(send), "3");
 });
@@ -74,6 +76,40 @@ test("clarification and test-ready cards expose only the actions appropriate to 
   const ready = requesterCard(`ADM-246 · 可以开始测试\n测试地址：${profile.testUrl}`);
   assert.deepEqual(ready.card.actions, [{ type: "Action.OpenUrl", title: "打开测试环境", url: profile.testUrl }]);
   assert.deepEqual(requesterCard("准备提测\n测试地址：javascript:alert(1)").card.actions, []);
+});
+
+test("one Issue reports its independently routed project states", () => {
+  using hub = new DatabaseSync(":memory:");
+  hub.exec("CREATE TABLE projections (collection TEXT, data TEXT)");
+  const put = hub.prepare("INSERT INTO projections VALUES (?,?)");
+  const subject = "loop:adm:task-1";
+  for (const [id, rule, state] of [
+    [1, "ADM", "done"],
+    [2, "TVM", "claimed"],
+  ] as const) {
+    put.run(
+      "events",
+      JSON.stringify({
+        id,
+        subject,
+        type: "task.created",
+        source: "octo-issue",
+        summary: "ADM-246 issue",
+        routed: JSON.stringify([rule]),
+      }),
+    );
+    put.run("runs", JSON.stringify({ id, rule, lane: subject, state }));
+  }
+  put.run("config", JSON.stringify({ rule: "ADM", subject, closed: true }));
+  const result = requesterProgress(undefined, hub, "adm", "requester", "ADM-246", undefined, false, true);
+  assert.equal(result?.publicState, "2 个项目");
+  assert.deepEqual(
+    result?.projects?.map(({ rule, state }) => [rule, state]),
+    [
+      ["ADM", "已结案"],
+      ["TVM", "进行中"],
+    ],
+  );
 });
 
 test("the progress timeline uses recorded event times and omits internal text", () => {
@@ -177,13 +213,14 @@ test("a start notice goes once to the verified original requester in the configu
   assert.equal(startNotification(db, "task-1", { ...route, intakeChannel: "other-thread" }, "ADM-12"), undefined);
   assert.equal(startNotification(db, "unknown-task", route, "ADM-12"), undefined);
   const link = "https://example.invalid/issues/ADM-12";
-  const notice = startNotification(db, "task-1", route, "ADM-12", link)!;
+  const notice = startNotification(db, "task-1", route, "ADM-12", link, undefined, "核对报表字段")!;
   let sends = 0;
   const send = async (channel: string, text: string, uid: string) => {
     sends++;
     assert.equal(channel, "notice-thread");
     assert.equal(uid, "person-1");
     assert.match(text, /Issue ADM-12.*已入队/);
+    assert.match(text, /Issue 标题：核对报表字段/);
     assert.doesNotMatch(text, /任务已开始|运行中/);
     assert.ok(text.includes(link));
     assert.match(text, /查进度命令：\/查进度 ADM-12/);

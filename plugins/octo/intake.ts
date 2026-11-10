@@ -47,6 +47,11 @@ export function issueUrl(value: unknown) {
   } catch {}
 }
 
+export function issueTitleLine(value: unknown) {
+  const title = typeof value === "string" ? value.replace(/\s+/g, " ").trim() : "";
+  return title ? [`Issue 标题：${title}`] : [];
+}
+
 export function draftFromSelection(selected: string): Draft {
   // Treat submitted text as data. Fleet can interpret mentions as dispatch instructions.
   const description = selected.trim().replace(/[@＠]/g, "[at]");

@@ -44,6 +44,8 @@ export type Adapter = {
   read(stdout: string, code: number | null, stderr: string): Reading;
   /** Where a person can open this session. */
   link?(session: string): string;
+  /** Read local conversation history for the sessions supplied by the hub. */
+  history?(sessions: string[]): unknown;
   /** Whether it's installed and signed in: what's wrong, in words a person can act on, or nothing. */
   check?(): string | null;
 };

@@ -1,7 +1,7 @@
 import type { SQLInputValue } from "node:sqlite";
 
 type Read = <T>(sql: string, params?: SQLInputValue[]) => T[];
-type Round = { state: string; createdAt?: string; claimedAt?: string; finishedAt?: string };
+type Round = { rule?: string; state: string; createdAt?: string; claimedAt?: string; finishedAt?: string };
 type Disposition = {
   stage?: string;
   stageLabel?: string;
@@ -27,7 +27,7 @@ export function issueProgress(all: Read, subject: string, rule?: string, accepte
   const scope = rule === undefined ? "" : " AND json_extract(data,'$.rule')=?";
   const params = rule === undefined ? [subject] : [subject, rule];
   const runs = all<Round>(
-    `SELECT json_extract(data,'$.state') AS state, json_extract(data,'$.created_at') AS createdAt,
+    `SELECT json_extract(data,'$.rule') AS rule, json_extract(data,'$.state') AS state, json_extract(data,'$.created_at') AS createdAt,
       json_extract(data,'$.claimed_at') AS claimedAt, json_extract(data,'$.finished_at') AS finishedAt
     FROM projections WHERE collection='runs' AND json_extract(data,'$.lane')=?${scope}
     ORDER BY json_extract(data,'$.id') DESC`,

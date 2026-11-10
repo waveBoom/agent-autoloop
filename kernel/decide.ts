@@ -5,6 +5,8 @@ import { latestBefore, nextRun, parseCron } from "./cron.ts";
 import { deadlines, MINUTE, offlineCard, OFFLINE_AFTER, RUN_LEASE, SEEN_EVERY, WORKER_FRESH } from "./due.ts";
 import { AuthError, Conflict, InputError, NotFound } from "./errors.ts";
 import { manualStatusLabels } from "./issue-progress.ts";
+import { localRecordsOf } from "./local-records.ts";
+import { requiresOriginalSession } from "../protocol/job.ts";
 import { iso, rows, type Change, type Fact, type Row, type Table, type View } from "./evolve.ts";
 import {
   agentsOf,
@@ -216,7 +218,8 @@ function enqueue(draft: Draft, rule: Rule, event: number, subject: string, resum
     rows(draft.view, "runs", { rule: rule.name, lane, state: "queued" }).find(isSameQueued) ??
     add(draft, "runs", { rule: rule.name, agent: rule.to, grp: rule.group, lane, state: "queued", ...stamps });
   put(draft, "run_events", `${run.id}:${event}`, { run_id: run.id, event_id: event });
-  if (resume) put(draft, "runs", run.id, { resume });
+  if (resume && !run.pinned_session) put(draft, "runs", run.id, { resume });
+  return run.id;
 }
 
 /** Keeps an event under a key of its own: one the hub makes up mustn't collide with one a source sent. */
@@ -407,6 +410,7 @@ function claimNext(draft: Draft, worker: string, claim: string) {
     Date.parse(run.not_before) <= draft.now &&
     ruleNamed(draft, run.rule) &&
     !draft.view.get("config", issueKey(run.rule, run.lane))?.appHandoff &&
+    !rows(draft.view, "runs", { rule: run.rule, lane: run.lane, state: "queued", session_blocked: 1 }, 1).length &&
     !claimed.some((other) => other.grp === run.grp && other.lane === run.lane) &&
     claimed.filter((other) => other.grp === run.grp).length < groupLimit(run.grp);
   // The same claim again means the answer got lost: it gets back the run it already has.
@@ -516,15 +520,19 @@ function applyReceipt(draft: Draft, run: Row, result: Result) {
   put(draft, "runs", id, { state: result.outcome, finished_at: draft.at, summary, error: null, cancel_at: null });
   closeOpen(draft, (key) => key === `run:${id}:failing`, "后来跑成了");
   closeOpen(draft, (key) => key === `run:${id}:unknown`, "结果回来了");
-  const eventIds = eventsOf(draft.view, id).map((event) => event.id);
+  const inputs = eventsOf(draft.view, id);
+  const eventIds = inputs.map((event) => event.id);
+  const sessionContinuation = inputs.some(({ type }) => requiresOriginalSession(type));
   const isAnswered = (card: Row) => card.state === "decided" && eventIds.includes(card.answer_event);
   for (const card of rows(draft.view, "cards", { answer_event: eventIds, state: "decided" }).filter(isAnswered)) {
     put(draft, "cards", card.id, { state: "done", result: summary, closed_at: draft.at, version: card.version + 1 });
   }
   for (const item of result.resolve ?? []) {
     const card = openInScope(draft.view, run).find((card) => card.id === item.card);
-    if (card) closeCard(draft, card, item.reason.trim(), `第 ${id} 轮`);
-    else rejected.push({ card: item.card, reason: "不在本轮核对范围" });
+    if (!card) rejected.push({ card: item.card, reason: "不在本轮核对范围" });
+    else if (sessionContinuation && (card.plan_approval || card.key.startsWith("test-review:")))
+      rejected.push({ card: item.card, reason: "审批卡仍需负责人处理" });
+    else closeCard(draft, card, item.reason.trim(), `第 ${id} 轮`);
   }
   const runRule = configuration(draft.view, run.rules_version).rules.find((item) => item.name === run.rule);
   for (const ask of result.ask ?? []) {
@@ -581,7 +589,17 @@ function finish(draft: Draft, id: number, token: string, given: unknown) {
     : run.usage;
   put(draft, "runs", id, { last_issued: run.issued, last_result: hash, issued: null, session, usage });
   let rejected: Rejected[] = [];
-  if (result.outcome === "failed") rejected = retryLater(draft, run, result);
+  if (result.sessionBlocked) {
+    if (!eventsOf(draft.view, id).some(({ type }) => requiresOriginalSession(type)))
+      throw new InputError("只有要求续接原会话的轮次可以报告阻塞");
+    put(draft, "runs", id, {
+      state: "queued",
+      session_blocked: true,
+      not_before: draft.at,
+      error: result.error || "原会话暂不可用",
+      ...nulls("claim", "claimed_at", "seen_at", "cancel_at"),
+    });
+  } else if (result.outcome === "failed") rejected = retryLater(draft, run, result);
   else if (result.outcome === "cancelled") {
     put(draft, "runs", id, {
       state: "cancelled",
@@ -647,7 +665,11 @@ function answer(draft: Draft, id: number, given: Row) {
         evidence: current.evidence,
       });
       const notifyIssue = /^[A-Z][A-Z0-9_-]*-\d+(?=\s|$)/.exec(card.source_title ?? "")?.[0];
-      return { changed: true, state: "closed", ...(notifyIssue && { notifyIssue, notifyStageAt: draft.at }) };
+      return {
+        changed: true,
+        state: "closed",
+        ...(notifyIssue && { notifyIssue, notifyStageAt: draft.at, notifyRule: card.rule }),
+      };
     }
     if (given.choice !== 1 || !text || !rule) throw new InputError("退回时请填写修改意见");
     businessStage(draft, card.rule, subject, "accepted", { evidence: text });
@@ -846,6 +868,8 @@ const HANDLERS: Record<string, (draft: Draft, ...args: any[]) => unknown> = {
         "set-display-status",
         "add-progress",
         "edit-progress",
+        "add-local-record",
+        "edit-local-record",
       ].includes(action)
     )
       throw new InputError("事项或操作不正确");
@@ -854,6 +878,24 @@ const HANDLERS: Record<string, (draft: Draft, ...args: any[]) => unknown> = {
     const key = issueKey(rule, subject);
     const current = draft.view.get("config", key);
     const active = runs.some((run) => ["queued", "claimed", "unknown"].includes(run.state));
+    if (action === "add-local-record" || action === "edit-local-record") {
+      if (typeof reason !== "string" || !reason.trim() || reason.length > 4000)
+        throw new InputError("请填写 4000 字以内的处理记录");
+      const records = [...localRecordsOf(current)];
+      if (action === "add-local-record") {
+        if (given.source !== "manual" && given.source !== "app") throw new InputError("请选择记录来源");
+        records.push({ id: String(draft.seq), source: given.source, text: reason.trim(), at: draft.at });
+      } else {
+        const index = records.findIndex(({ id }) => id === given.record);
+        const old = records[index];
+        if (!old) throw new NotFound("找不到这条处理记录");
+        if (old.text !== given.expectedText || (old.editedAt ?? null) !== given.expectedEditedAt)
+          throw new Conflict("这条记录已更新，请刷新后再编辑");
+        records[index] = { ...old, text: reason.trim(), editedAt: draft.at };
+      }
+      put(draft, "config", key, { rule, subject, localRecords: records });
+      return { ok: true };
+    }
     if (action === "set-display-status") {
       if (current?.closed) throw new Conflict("事项已结案");
       const status = given.status;
@@ -909,6 +951,7 @@ const HANDLERS: Record<string, (draft: Draft, ...args: any[]) => unknown> = {
       return { ok: true };
     }
     if (action === "app-handoff") {
+      if (runs.some(({ session_blocked }) => session_blocked)) throw new Conflict("请先重试被阻塞的原会话");
       if (current?.closed || current?.appHandoff || runs.some((run) => ["claimed", "unknown"].includes(run.state)))
         throw new Conflict("请等当前轮次结束，再转 App 接手");
       const run = runs.find(({ id }) => id === given.run);
@@ -919,43 +962,43 @@ const HANDLERS: Record<string, (draft: Draft, ...args: any[]) => unknown> = {
         !run.link.endsWith(`/${run.session}`)
       )
         throw new InputError("请选择有桌面会话链接的轮次");
-      if (deliveryCard !== undefined) {
-        const card = draft.view.get("cards", deliveryCard);
-        if (
-          !card ||
-          card.rule !== rule ||
-          card.lane !== subject ||
-          card.state !== "open" ||
-          card.kind !== "ask" ||
-          card.plan_approval ||
-          card.key.startsWith("test-review:")
-        )
-          throw new Conflict("只能关联此事项的待处理操作卡");
-      }
       put(draft, "config", key, {
         rule,
         subject,
-        appHandoff: { id: draft.seq, run: run.id, link: run.link, card: deliveryCard ?? null, at: draft.at },
+        appHandoff: { id: draft.seq, run: run.id, link: run.link, at: draft.at },
       });
       return { ok: true };
     }
     if (action === "app-note" || action === "app-return") {
       const handoff = current?.appHandoff;
       if (!handoff || handoff.id !== given.handoff) throw new Conflict("App 接手记录已变化，请刷新");
-      if (typeof reason !== "string" || !reason.trim() || reason.length > 4000)
-        throw new InputError("请填写 4000 字以内的 App 操作结果");
-      const text = reason.trim();
+      const records = localRecordsOf(current);
+      let text = typeof reason === "string" ? reason.trim() : "";
+      if (action === "app-return" && given.records !== undefined) {
+        if (
+          !Array.isArray(given.records) ||
+          !given.records.length ||
+          given.records.some((id: unknown) => typeof id !== "string")
+        )
+          throw new InputError("请选择要交回的处理记录");
+        const ids = new Set(given.records);
+        const chosen = records.filter(({ id }) => ids.has(id));
+        if (chosen.length !== ids.size) throw new Conflict("所选处理记录已变化，请刷新");
+        text = chosen.map((record) => record.text).join("\n\n");
+      }
+      if (!text || text.length > 4000) throw new InputError("请填写 4000 字以内的 App 操作结果");
       const note = { text, at: draft.at };
       if (action === "app-note") {
         const notes = handoff.notes ?? (handoff.note ? [handoff.note] : []);
-        put(draft, "config", key, { appHandoff: { ...handoff, note, notes: [...notes, note] } });
+        put(draft, "config", key, {
+          appHandoff: { ...handoff, note, notes: [...notes, note] },
+          localRecords: [...records, { ...note, id: String(draft.seq), source: "app" }],
+        });
         return { ok: true };
       }
       const targetRule = ruleNamed(draft, rule);
       const run = draft.view.get("runs", handoff.run);
       if (!targetRule?.parallel || !run) throw new Conflict("找不到接手轮次或当前规则已不支持按事项续办");
-      const card = handoff.card == null ? undefined : draft.view.get("cards", handoff.card);
-      if (card?.state === "open") closeCard(draft, card, "已通过 App 接手处理", "本人", text);
       const event = recordEvent(
         draft,
         sourceOf(draft.view, run.id) ?? SCHEDULE,
@@ -970,10 +1013,16 @@ const HANDLERS: Record<string, (draft: Draft, ...args: any[]) => unknown> = {
       );
       const compatible =
         run.agent === targetRule.to && run.rules_version === draft.view.get("config", "rules")?.version;
-      enqueue(draft, targetRule, event, subject, compatible ? run.session : null);
+      if (!compatible || !run.session) throw new Conflict("原会话执行配置已变化，无法交回原会话");
+      const nextRun = enqueue(draft, targetRule, event, subject, run.session);
+      put(draft, "runs", nextRun, { pinned_session: run.session });
       put(draft, "config", key, {
         appHandoff: null,
         appResult: { ...note, notes: handoff.notes ?? (handoff.note ? [handoff.note] : []) },
+        localRecords:
+          given.records !== undefined || records.at(-1)?.text === text
+            ? records
+            : [...records, { ...note, id: String(draft.seq), source: "app" }],
       });
       return { ok: true };
     }
@@ -1096,10 +1145,54 @@ const HANDLERS: Record<string, (draft: Draft, ...args: any[]) => unknown> = {
     }
     return { ok: true };
   },
+  retrySession(draft, id) {
+    const run = draft.view.get("runs", id);
+    if (!run) throw new NotFound("没有这一轮");
+    const rule = ruleNamed(draft, run.rule);
+    const issue = draft.view.get("config", issueKey(run.rule, run.lane));
+    const session = run.pinned_session ?? run.session;
+    if (!rule?.parallel || !run.lane || !session || rule.to !== run.agent || issue?.closed || issue?.appHandoff)
+      throw new Conflict("任务当前无法续接原会话");
+    if (!run.session_blocked) {
+      const same = rows(draft.view, "runs", { rule: run.rule, lane: run.lane });
+      if (same.some(({ state }) => ["queued", "claimed", "unknown"].includes(state)))
+        throw new Conflict("任务还有未结束的轮次");
+      if (same.some((other) => other.id > run.id && other.session)) throw new Conflict("已有更新的会话，请刷新后重试");
+      const event = recordEvent(
+        draft,
+        SCHEDULE,
+        {
+          id: `session-retry:${draft.seq}`,
+          type: "session.retry",
+          subject: run.lane,
+          summary: "负责人请求续办原会话",
+          detail: "核对当前进展，从未完成的步骤继续。已完成的操作不要重复执行。",
+        },
+        [run.rule],
+      );
+      const next = enqueue(draft, rule, event, run.lane, session);
+      put(draft, "runs", next, { pinned_session: session });
+      return;
+    }
+    if (run.state !== "queued") throw new Conflict("这轮没有可重试的原会话");
+    put(draft, "runs", id, {
+      state: "queued",
+      attempts: run.attempts + 1,
+      session_blocked: false,
+      resume: session,
+      not_before: draft.at,
+      ...nulls("finished_at", "claimed_at", "seen_at", "error", "claim"),
+    });
+  },
   cancel(draft, id) {
     const run = draft.view.get("runs", id);
     if (!run) throw new NotFound("没有这一轮");
-    if (run.state === "queued") put(draft, "runs", id, { state: "cancelled", finished_at: draft.at });
+    if (run.state === "queued")
+      put(draft, "runs", id, {
+        state: "cancelled",
+        finished_at: draft.at,
+        ...(run.session_blocked && { session_blocked: false }),
+      });
     else if (run.state === "claimed") put(draft, "runs", id, { cancel_at: draft.at });
     else throw new InputError("这一轮已经结束了");
   },

@@ -191,7 +191,13 @@ test("Codex: access, new and going on", { skip: !stubbed(codex, {}) }, () => {
   assert.ok(argv.at(-1)!.endsWith("做这件事"));
   assert.ok(argv.includes('sandbox_mode="workspace-write"'));
   assert.ok(argv.includes('approval_policy="never"'));
-  assert.ok(stubbed(codex, { access: "read" })!.includes('sandbox_mode="read-only"'));
+  const read = stubbed(codex, { access: "read" })!;
+  assert.ok(read.includes("--ignore-user-config"));
+  assert.ok(read.includes('default_permissions="loop-read-network"'));
+  assert.ok(read.includes('permissions.loop-read-network={extends=":read-only", network={enabled=true}}'));
+  assert.ok(read.includes('approval_policy="never"'));
+  assert.ok(read.includes('shell_environment_policy.inherit="core"'));
+  assert.ok(!read.some((arg) => arg.startsWith("sandbox_mode=")));
   assert.ok(stubbed(codex, { access: "full" })!.includes('sandbox_mode="danger-full-access"'));
   const again = stubbed(codex, { resume: "thread-1", model: "m", effort: "xhigh" })!;
   assert.deepEqual(again.slice(1, 3), ["exec", "resume"]);

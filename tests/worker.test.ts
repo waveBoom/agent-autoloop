@@ -15,6 +15,7 @@
 // A shell replacing itself with the final move must not lose its identity before the exit file is published.
 // A failed or timed-out receipt repair must preserve the original business outcome; cancellation must reap a child
 // ignoring SIGTERM even after restart; adding usage must not turn a missing price into a reported zero.
+// A fresh session after a failed resume must receive the same task's available conversation history.
 // A plugin that can't read what it printed, or gives back nothing, ends the worker, holds the run for ever, counts a run still
 // going as ended, or starts its prompt again in a new session, whether the run ended or vanished; or hands in a session made
 // up here in place of the one it read while the run was going, which a retry can't go on in; trouble with one run, like a
@@ -43,6 +44,7 @@ writeFileSync(
   `
 export default {
   command: (t) => ["/bin/sh", "-c", t.command[0], "scripted", t.resume ?? "", t.prompt],
+  history: (ids) => ids.map((id) => ({ id, messages: ["previous conversation"] })),
   read(stdout, code, stderr) {
     const session = /session=(\\S+)/.exec(stdout)?.[1];
     const finished = stdout.includes("TURN-OVER");
@@ -202,6 +204,33 @@ const worker = (hub: ReturnType<typeof fakeHub>, more: object = {}) =>
 /** Runs given together can finish in either order. */
 const resultOf = (hub: ReturnType<typeof fakeHub>, given: { run: number }) =>
   hub.results.find((result) => result.run === given.run);
+
+test("a desktop handoff retries a busy original session after 10 and 20 seconds, then stops at five minutes", async () => {
+  const hub = fakeHub();
+  let clock = Date.now();
+  const given = job({
+    use: "scripted",
+    session: "original-session",
+    command: ['test "$1" = original-session || exit 9; echo "thread already has an active writer" >&2; exit 1'],
+  });
+  given.context.events[0].type = "app.returned";
+  hub.jobs.push(given);
+  const running = worker(hub, { now: () => clock });
+  const file = join(home, "worker", "runs", `${given.run}-1`, "entry.json");
+  const nextAt = () => (existsSync(file) ? JSON.parse(readFileSync(file, "utf8")).resumeWait?.nextAt : undefined);
+  const start = clock;
+  await until(running, () => nextAt() === start + 10_000);
+  clock += 9_000;
+  await running.tick();
+  assert.equal(nextAt(), start + 10_000);
+  clock += 1_000;
+  await until(running, () => nextAt() === start + 30_000);
+  clock = start + 300_000;
+  await until(running, () => Boolean(resultOf(hub, given)));
+  assert.equal(resultOf(hub, given)?.session, "original-session");
+  assert.equal(resultOf(hub, given)?.sessionBlocked, true);
+  assert.match(resultOf(hub, given)?.error, /等待 5 分钟/);
+});
 /**
  * A step that holds a script until the test opens the gate, so "still going" doesn't depend on how fast this machine is.
  * It gives up after the 30 seconds a `sleep 30` would take: a test that fails leaves nothing running.
@@ -591,6 +620,33 @@ test("a session that can't be gone on in starts a new one, once", async () => {
   const f = worker(failing);
   await until(f, () => failing.results.length === 1);
   assert.deepEqual([failing.results[0].outcome, failing.results[0].error], ["failed", "nope"]);
+});
+
+test("a fresh launch after resume failure receives the previous conversation", async () => {
+  const hub = fakeHub();
+  const script = `if [ -n "$1" ]; then exit 1; fi
+    case "$2" in *session-history.json*) ;; *) exit 2;; esac
+    grep -q 'previous conversation' "${"$"}{AGENT_AUTOLOOP_CONTEXT%/*}/session-history.json" || exit 3
+    printf 'session=new\\n开了新会话也做完了\\n'`;
+  hub.jobs.push(job({ use: "scripted", command: [script], session: "old" }));
+  await until(worker(hub), () => hub.results.length === 1);
+  assert.equal(hub.results[0].outcome, "done");
+});
+
+test("a new session receives all distinct history IDs supplied for its task", async () => {
+  const hub = fakeHub();
+  const fresh = job({
+    use: "scripted",
+    command: [
+      `history="${"$"}{AGENT_AUTOLOOP_CONTEXT%/*}/session-history.json"
+    [ "$(grep -c '"id": "earlier"' "$history")" = 1 ] || exit 2
+    grep -q '"id": "later"' "$history" || exit 3
+    printf 'session=new\\n历史已交接\\n'`,
+    ],
+  });
+  hub.jobs.push({ ...fresh, context: { ...fresh.context, previousSessions: ["earlier", "earlier", "later"] } });
+  await until(worker(hub), () => hub.results.length === 1);
+  assert.equal(hub.results[0].summary, "历史已交接");
 });
 
 test("a turn that went on in its session and then broke stays there, and its prompt isn't run again", async () => {

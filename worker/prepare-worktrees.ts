@@ -76,7 +76,7 @@ function assertNoCheckoutFilters(repo: string) {
 export function prepareIssueWorktrees(job: Job, root: string, now: number): Record<string, Worktree> | undefined {
   if (!job.rule.prepareWorktrees) return job.rule.worktrees;
   const { issueSubject, approvedPlan, approvedRepositories } = job.context;
-  const writable = job.rule.planApproval && job.agent.access === "edit" && Boolean(approvedPlan);
+  const writable = job.rule.planApproval && job.agent.access !== "read" && Boolean(approvedPlan);
   const worktrees = { ...job.rule.worktrees };
   if (!issueSubject) {
     if (writable) throw new Error("准备任务工作区需要事项编号");
