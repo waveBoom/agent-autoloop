@@ -68,6 +68,16 @@ test("approved preparation uses recorded main commits and shares a branch across
     agent: { id: "codex", name: "Codex", use: "codex", access: "read" },
     context: {
       issueSubject: "loop:workspace:issue-123",
+      continuity: {
+        originalIssue: {
+          summary: "任务",
+          detail: "",
+          link: "https://im.deepminer.com.cn/fleet/adm-81pn/issues/ADM-257",
+        },
+        recentRuns: [],
+        recentInputs: [],
+        recentDecisions: [],
+      },
       events: [],
       answers: [],
       timers: [],
@@ -83,12 +93,12 @@ test("approved preparation uses recorded main commits and shares a branch across
   job.context.approvedPlan = "修改 web 和 api";
   job.context.approvedRepositories = ["web", "api"];
   assert.throws(() => prepareIssueWorktrees(job, registry, now), /origin\/main/);
-  assert.equal(git(web.path, "rev-parse", "fea_issue123_20261108"), web.base);
+  assert.equal(git(web.path, "rev-parse", "fea_ADM257"), web.base);
   assert.equal(git(web.path, "branch", "--show-current"), "unrelated");
   assert.equal(git(web.path, "rev-parse", "main"), web.localMain);
   git(api.origin, "update-ref", "refs/heads/main", api.base);
   const bindings = prepareIssueWorktrees(job, registry, now + 86400000)!;
-  assert.equal(bindings.web.branch, "fea_issue123_20261108");
+  assert.equal(bindings.web.branch, "fea_ADM257");
   assert.equal(bindings.api.branch, bindings.web.branch);
   assert.equal(git(bindings.api.path, "rev-parse", "HEAD"), api.base);
   assert.deepEqual(prepareIssueWorktrees(job, registry, now + 172800000), bindings);

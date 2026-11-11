@@ -273,7 +273,11 @@ async function route(call: Call): Promise<Response> {
     return json(services.why(runId));
   }
   if (method === "POST" && action === "cancel") return ownerAct(call, "cancel", runId);
-  if (method === "POST" && action === "retry") return ownerAct(call, "retrySession", runId);
+  if (method === "POST" && action === "retry") {
+    requireKey(call, "owner");
+    act(call, "retrySession", runId, await readJson(request));
+    return json({ ok: true });
+  }
   if (method === "POST" && action === "started") {
     act(call, "started", runId, token, await readJson(request));
     return json({ ok: true });

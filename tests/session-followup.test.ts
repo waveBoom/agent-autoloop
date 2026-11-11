@@ -5,6 +5,37 @@ import { test } from "node:test";
 import { parseRules } from "../protocol/rules.ts";
 import { World } from "../sim/world.ts";
 
+test("local debugging holds queued work until the matching handoff returns", () => {
+  const world = new World();
+  try {
+    const issue = { rule: "one", subject: "issue-debug" };
+    world.call("ingest", "app", { id: "debug", type: "one", subject: issue.subject });
+    const { localDebug } = world.call("issueDisposition", {
+      ...issue,
+      action: "local-debug-start",
+      name: "web",
+      original: "refs/heads/main",
+      repo: "/repo",
+    });
+    world.restart();
+    assert.equal(world.call("claimNext", "w1", "paused"), null);
+    assert.throws(
+      () =>
+        world.call("issueDisposition", {
+          ...issue,
+          action: "local-debug-return",
+          name: "web",
+          handoff: localDebug.id + 1,
+        }),
+      /状态已变化/,
+    );
+    world.call("issueDisposition", { ...issue, action: "local-debug-return", name: "web", handoff: localDebug.id });
+    assert.ok(world.call("claimNext", "w1", "resumed"));
+  } finally {
+    world.view.close();
+  }
+});
+
 test("App handoff pauses work and lets the resumed Agent resolve only verified task cards", () => {
   const world = new World();
   const issue = { rule: "one", subject: "issue-1" };
@@ -25,6 +56,14 @@ test("App handoff pauses work and lets the resumed Agent resolve only verified t
     update("app-handoff", { run: first.run });
     const key = `issue:${JSON.stringify([issue.rule, issue.subject])}`;
     const handoff = world.view.get("config", key)?.appHandoff.id;
+    const { localDebug } = update("local-debug-start", {
+      name: "web",
+      original: "refs/heads/main",
+      repo: "/repo",
+    });
+    assert.throws(() => update("app-return", { handoff, records: [] }), /先把本地调试分支交回/);
+    update("local-debug-return", { name: "web", handoff: localDebug.id });
+    assert.equal(world.view.get("config", key)?.appHandoff.id, handoff);
     world.call("ingest", "app", { id: "while-in-app", type: "one", subject: issue.subject });
     update("app-note", { handoff, reason: "已复现" });
     update("app-note", { handoff, reason: "已截图" });
@@ -58,7 +97,8 @@ test("App handoff pauses work and lets the resumed Agent resolve only verified t
     assert.equal(world.view.get("runs", blocked.run)?.session_blocked, true);
     world.call("ingest", "app", { id: "while-blocked", type: "one", subject: issue.subject });
     assert.equal(claim("blocked"), null);
-    world.call("retrySession", blocked.run);
+    assert.throws(() => world.call("retrySession", blocked.run, { note: "长".repeat(501) }), /500/);
+    world.call("retrySession", blocked.run, { note: "先核对测试分支" });
     const continued = claim("retry");
     assert.equal(continued.run, blocked.run);
     assert.equal(continued.session, "app-session");
@@ -67,12 +107,18 @@ test("App handoff pauses work and lets the resumed Agent resolve only verified t
       [1, 2],
     );
     assert.deepEqual(
-      continued.context.events.map(({ id, detail }: { id: string; detail: string }) => [id, detail]),
+      continued.context.events
+        .filter(({ type }: { type: string }) => type !== "session.retry")
+        .map(({ id, detail }: { id: string; detail: string }) => [id, detail]),
       [
         ["while-in-app", ""],
         [`app-handoff:${handoff}`, "已复现，请核对日志"],
         ["while-blocked", ""],
       ],
+    );
+    assert.match(
+      continued.context.events.find(({ type }: { type: string }) => type === "session.retry")?.detail ?? "",
+      /先核对测试分支/,
     );
     world.finish(continued.run, {
       outcome: "done",
@@ -82,15 +128,29 @@ test("App handoff pauses work and lets the resumed Agent resolve only verified t
     assert.equal(world.view.get("cards", 1)?.state, "closed");
     assert.equal(world.view.get("cards", 2)?.state, "open");
     assert.equal(world.view.get("cards", 3)?.state, "open");
-    world.call("retrySession", continued.run);
+    world.call("retrySession", continued.run, { note: "继续核对验收结果" });
     assert.throws(() => world.call("retrySession", continued.run), /还有未结束/);
     const latestRetry = claim("retry-latest");
     assert.notEqual(latestRetry.run, continued.run);
     assert.equal(latestRetry.session, "app-session");
+    assert.match(latestRetry.context.events[0].detail, /继续核对验收结果/);
     assert.deepEqual(
       latestRetry.context.events.map(({ type }: { type: string }) => type),
       ["session.retry"],
     );
+    world.call("started", latestRetry.run, latestRetry.token, {
+      session: "app-session",
+      link: "codex://threads/app-session",
+    });
+    world.finish(latestRetry.run, { outcome: "done", session: "app-session" });
+    update("app-handoff", { run: latestRetry.run });
+    const debugHandoff = world.view.get("config", key)?.appHandoff.id;
+    const previousRecords = world.view.get("config", key)?.localRecords;
+    update("app-return", { handoff: debugHandoff, records: [] });
+    const sessionOnly = claim("session-only");
+    assert.equal(sessionOnly.session, "app-session");
+    assert.match(sessionOnly.context.events[0].detail, /直接续接原会话/);
+    assert.deepEqual(world.view.get("config", key)?.localRecords, previousRecords);
   } finally {
     world.view.close();
   }

@@ -7,7 +7,7 @@ import type { Worktree } from "../kernel/rules.ts";
 import type { Job } from "../protocol/job.ts";
 import { checkWorktrees } from "./worktrees.ts";
 
-type Binding = Worktree & { repo: string };
+type Binding = Worktree & { repo: string; adopted?: boolean };
 type Registration = { branch: string; repositories: Record<string, Binding> };
 
 function git(repo: string, args: string[]) {
@@ -115,7 +115,14 @@ export function prepareIssueWorktrees(job: Job, root: string, now: number): Reco
     .format(now)
     .replaceAll("-", "");
   const manualBranches = new Set(Object.values(worktrees).map((binding) => binding.branch));
-  const branch = existing?.branch ?? [...manualBranches][0] ?? `fea_issue${id}_${date}`;
+  const issueLink =
+    job.context.continuity?.originalIssue?.link ||
+    job.context.events.find(({ link }) => /\/fleet\/[^/]+\/issues\//.test(link))?.link;
+  const publicId = /^https?:\/\/[^/]+\/fleet\/[^/]+\/issues\/([a-z][a-z0-9]{0,39})-(\d{1,12})\/?(?:[?#].*)?$/i.exec(
+    issueLink ?? "",
+  );
+  const generated = publicId ? `fea_${publicId[1].toUpperCase()}${publicId[2]}` : `fea_issue${id}_${date}`;
+  const branch = existing?.branch ?? [...manualBranches][0] ?? generated;
   if (manualBranches.size > 1 || (manualBranches.size && !manualBranches.has(branch)))
     throw new Error("同一事项的仓库须使用同一个任务分支");
   checkWorktrees(job.rule);
@@ -126,7 +133,8 @@ export function prepareIssueWorktrees(job: Job, root: string, now: number): Reco
   for (const { alias, repository } of requests) {
     if (Object.hasOwn(worktrees, alias)) continue;
     const repo = realpathSync(repository.path.replace(/^~(?=\/)/, homedir()));
-    const path = join(folder, alias);
+    const bindingPath = registration.repositories[alias];
+    const path = bindingPath?.adopted ? bindingPath.path : join(folder, alias);
     const ref = `refs/heads/${branch}`;
     let binding = Object.hasOwn(registration.repositories, alias) ? registration.repositories[alias] : undefined;
     if (binding && (binding.repo !== repo || binding.path !== path || binding.branch !== branch))
@@ -160,6 +168,7 @@ export function prepareIssueWorktrees(job: Job, root: string, now: number): Reco
       save(file, registration);
     }
     if (!pathExists(path)) {
+      if (binding.adopted) throw new Error(`仓库「${alias}」接管的 App 工作区已移动或删除`);
       assertNoCheckoutFilters(repo);
       if (refExists(repo, ref)) {
         if (git(repo, ["rev-parse", "--verify", ref]) !== binding.baseCommit)
@@ -169,7 +178,7 @@ export function prepareIssueWorktrees(job: Job, root: string, now: number): Reco
         git(repo, ["worktree", "add", "-b", branch, "--", path, binding.baseCommit]);
       }
     }
-    const { repo: _repo, ...worktree } = binding;
+    const { repo: _repo, adopted: _adopted, ...worktree } = binding;
     checkWorktrees({ ...job.rule, worktrees: { [alias]: worktree } });
     worktrees[alias] = worktree;
   }

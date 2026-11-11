@@ -50,6 +50,48 @@ const task = (id: string, title: string, status = "todo"): OctoTask => ({
   assignee_octo_uid: "user",
 });
 
+test("explicit collection adds a route without replaying existing events or changing their IDs", async () => {
+  const issue = task("extra", "adm request");
+  const subject = "loop:workspace:extra";
+  let state: OctoState = {
+    version: 1,
+    scope,
+    baselineAt: 0,
+    tasks: { extra: { route: { rule: "adm", source: "adm" }, created: true, comments: ["old"] } },
+  };
+  const sent: string[] = [];
+  const input = {
+    scope,
+    rules,
+    tasks: [issue],
+    routes: {},
+    now: 1,
+    save: (next: OctoState) => {
+      state = structuredClone(next);
+    },
+    emit: async (route: { rule: string }, event: { id: string }) => {
+      sent.push(`${route.rule} ${event.id}`);
+    },
+    comments: async () =>
+      ["old", "new"].map((comment_id) => ({
+        comment_id,
+        content: comment_id,
+        created_at: "2026-11-10T00:00:00Z",
+      })),
+  };
+  const explicit = { ...input, selectedIssue: "extra", selectedRule: "tvm" };
+  assert.equal((await collectOcto(state, explicit)).created, 1);
+  assert.equal((await collectOcto(state, explicit)).created, 0);
+  assert.equal(sent.length, 1);
+  assert.match(sent[0], /^tvm loop:workspace:extra:rule:[a-f0-9]+:created$/);
+  await collectOcto(state, input);
+  assert.deepEqual(
+    sent.filter((item) => item.startsWith("adm ")),
+    [`adm ${subject}:comment:new`],
+  );
+  assert.equal(sent.filter((item) => item.startsWith("tvm ") && item.includes(":comment:")).length, 2);
+});
+
 test("an unclear Issue is deferred with a clarification and is retried after the project is supplied", async () => {
   let state: OctoState = { version: 1, scope, baselineAt: 0, tasks: {} };
   const sent: string[] = [];

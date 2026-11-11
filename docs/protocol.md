@@ -137,11 +137,17 @@ Worker 启动 Agent 前只读核对 worktree 归属、唯一任务分支及提�
 
 规则设置 `prepareWorktrees: true` 时须开启 `planApproval` 并登记 `repositories`。方案回执的 `ask.repositories` 列出本次需要的仓库别名。中台拒绝未知仓库，并将名单和拉取主分支的操作展示在本人确认卡。只有本轮方案有效且 Agent 权限为 `edit`，Worker 才准备工作区。
 
-Worker 从 `subject` 解析 Issue ID，支持 `issue-123` 或 `loop:workspace:issue-123`，也支持 Loop task 的字母、数字、连字符编号。首次准备生成 `fea_issue{id}_YYYYMMDD`，日期按北京时间。后续仓库沿用原分支名。若 Issue 已有手工登记，则复用其一致的分支名。
+Worker 从 `subject` 解析 Issue ID。首次准备时，若原 Issue 链接有可识别的公开编号，例如 ADM-257，则生成 `fea_ADM257`。其他事项使用 `fea_issue{id}_YYYYMMDD`，日期按北京时间。续办和追加仓库沿用已登记的分支名，包括已有手工登记。
+
+仓库客户端可通过事项操作 `local-debug-start` 和 `local-debug-return` 暂停和恢复派发。开始时核对当前没有执行中轮次，持久化交接编号、仓库和原目录分支。外壳检查两处改动后，将同一需求分支从任务 worktree 切到原项目目录；交回时先恢复原目录分支，再让任务 worktree 检出需求分支，最后核对交接编号并恢复派发。失败时保留交接记录供重试。推送使用该需求分支的提交到 origin 同名分支。
 
 对于配置了 origin 的仓库，获批后拉取 `baseBranch` 对应的远端跟踪引用，再把明确的提交号传给 `git worktree add`。无远端的仓库使用已配置的本地主分支引用。若仓库配置了其他远端却没有 origin，则交回确认。登记保存实际基线引用，不移动原 checkout 或本地主分支。
 
 Worker 在自己的 `worker/worktrees/` 保存准备记录，先记录仓库路径、分支、基线与目标 worktree，再创建工作区。重试核对并复用已有工作区。运行在同一 Worker 的后续只读轮次也能读取已有登记。编辑轮次只把本轮获批仓库的 worktree 添加为额外可写目录。记录随 Worker 本机存储保留，换 Worker 需要另行安排迁移。
+
+### 测试分支配置
+
+Worker 指令明确提供工作流 `cwd/test-delivery.json` 入口。涉及合入或推送测试分支时，Agent 先读取文件中对应仓库别名的 `repositories.<alias>.testBranch`，按获批范围执行并核验远端。进入任务 worktree 后仍读取工作流目录的配置。文件、仓库条目或显式测试分支缺失及配置不可读时，通过 `ask` 请本人明确目标，结束本轮。测试地址读取同一文件，Agent 不按远端分支名猜测测试目标。
 
 ### 普通事件续接会话
 
@@ -158,6 +164,8 @@ Job 也可包含可选的 `context.previousSessions`，其中是同规则、同�
 桌面应用交回轮次锁定原会话。写入者冲突时 Worker 先等 10 秒，后续每次等 20 秒，总等待最多 5 分钟。超时或原会话无法启动时，通过 `sessionBlocked: true` 报告失败，Hub 停止该事项的派发。负责人可请求 `POST /v1/runs/:id/retry` 重试同一轮和原会话。
 
 事项空闲时，同一接口也可续接最近一轮有记录的会话。Hub 创建带内部 `session.retry` 事件的新轮次并锁定原会话，不重放旧事件。支持这项能力的 Hub 返回 `supportsLatestSessionRetry: true`。
+
+重试请求可附上 `{"note":"补充说明"}`，最多 500 字。Hub 将非空说明作为 `session.retry` 事件交给续办轮次。空请求仍可直接续办。
 
 ## 来源：把世界变成事件
 

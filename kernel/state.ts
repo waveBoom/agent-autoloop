@@ -102,7 +102,28 @@ export function stateOf(now: number, before: number | undefined, rules: Rules, {
     const { status, label } = issueProgress(all, lane, rule);
     issueStatuses[key] = { status, label };
   }
-  const ownerCard = (card: Row) => ({ ...view(card), runId: card.run_id ?? null, subject: card.lane ?? "" });
+  const firstRuns = new Map<string, number | undefined>();
+  const taskId = (rule: string, lane: string, runId?: number | null, cardId?: number) => {
+    if (rule && lane) {
+      const key = JSON.stringify([rule, lane]);
+      if (!firstRuns.has(key)) {
+        const first = all<{ id: number }>("SELECT id FROM runs WHERE rule=? AND lane=? ORDER BY id LIMIT 1", [
+          rule,
+          lane,
+        ])[0]?.id;
+        firstRuns.set(key, first);
+      }
+      const first = firstRuns.get(key);
+      return first ? `T-${first}` : undefined;
+    }
+    return runId ? `T-${runId}` : cardId ? `C-${cardId}` : undefined;
+  };
+  const ownerCard = (card: Row) => ({
+    ...view(card),
+    runId: card.run_id ?? null,
+    subject: card.lane ?? "",
+    taskId: taskId(card.rule, card.lane, card.run_id, card.id),
+  });
   return {
     now: iso(now),
     timezone: rules.timezone,
@@ -144,6 +165,7 @@ export function stateOf(now: number, before: number | undefined, rules: Rules, {
     channels: Object.entries(rules.channels).map(([id, { name }]) => ({ id, name, ...presence(`channel:${id}`) })),
     runs: visible.map((run) => ({
       id: run.id as number,
+      taskId: taskId(run.rule, run.lane, run.id),
       number: run.lane
         ? (all<{ n: number }>("SELECT COUNT(*) AS n FROM runs WHERE rule=? AND lane=? AND id<=?", [
             run.rule,

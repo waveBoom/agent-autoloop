@@ -23,7 +23,7 @@ const uuid = /^[a-f0-9]{8}(?:-[a-f0-9]{4}){3}-[a-f0-9]{12}$/i;
 const run = promisify(execFile);
 type Scope = { workspaceId: string; assigneeUid: string; hubUrl: string };
 type Route = { rule: string; source: string };
-type RouteProgress = { created: boolean; comments: string[]; route?: Route };
+type RouteProgress = { created: boolean; comments: string[]; route?: Route; legacyEventIds?: boolean };
 type Tracked = RouteProgress & {
   branches?: RouteProgress[];
   historical?: boolean;
@@ -150,8 +150,7 @@ export async function collectOcto(prior: OctoState | undefined, input: Input) {
       : requested !== undefined
         ? requestedRules
         : issueRouteCandidates(rules, task.title, task.description);
-    if (explicit && saved && (requestedRules.length !== 1 || !candidates.includes(requestedRules[0])))
-      throw new Error("指定规则与该 Issue 已保存的归属不符");
+    if (explicit && requestedRules.length !== 1) throw new Error("指定规则不存在或匹配到多条规则");
     if (!candidates.length || (requested !== undefined && !saved && candidates.length !== 1)) {
       pending.push({ task: id, candidates, reason: "需要确认规则归属" });
       if (!saved && requested === undefined) {
@@ -197,7 +196,17 @@ export async function collectOcto(prior: OctoState | undefined, input: Input) {
     });
     if (!saved && destinations.length !== names.length) continue;
     if (!destinations.length) continue;
-    if (!saved) {
+    if (saved && explicit && !saved.some(({ route }) => route?.rule === requestedRules[0])) {
+      const previous = tracked.branches ?? [
+        {
+          route: tracked.route,
+          created: tracked.created,
+          comments: tracked.comments,
+          legacyEventIds: true,
+        },
+      ];
+      tracked.branches = [...previous, destinations[0].progress];
+    } else if (!saved) {
       if (destinations.length === 1) {
         tracked.route = destinations[0].route;
         destinations[0].progress = tracked;
@@ -213,8 +222,10 @@ export async function collectOcto(prior: OctoState | undefined, input: Input) {
     if (!saved || input.selectedIssue) input.save(state);
     const title = task.identifier ? `${task.identifier} ${task.title}` : task.title;
     const details = { subject, summary: clip(title, 200), link: issueUrl(task.url) };
-    const eventPrefix = ({ rule }: Route) =>
-      tracked.branches ? `${subject}:rule:${createHash("sha256").update(rule).digest("hex").slice(0, 24)}` : subject;
+    const eventPrefix = ({ rule }: Route, progress: RouteProgress) =>
+      tracked.branches && !progress.legacyEventIds
+        ? `${subject}:rule:${createHash("sha256").update(rule).digest("hex").slice(0, 24)}`
+        : subject;
     for (const { route, types, progress } of destinations) {
       input.onRoute?.(route);
       if (progress.created) continue;
@@ -222,7 +233,7 @@ export async function collectOcto(prior: OctoState | undefined, input: Input) {
         route,
         parseEvent({
           ...details,
-          id: `${eventPrefix(route)}:created`,
+          id: `${eventPrefix(route, progress)}:created`,
           type: types.created,
           detail: clip(task.description, 4000),
         }),
@@ -248,7 +259,7 @@ export async function collectOcto(prior: OctoState | undefined, input: Input) {
           route,
           parseEvent({
             ...details,
-            id: `${eventPrefix(route)}:comment:${comment.comment_id}`,
+            id: `${eventPrefix(route, progress)}:comment:${comment.comment_id}`,
             type: types.comment,
             detail: clip(`新增评论：\n${comment.content}\n\n任务描述：\n${task.description}`, 4000),
           }),

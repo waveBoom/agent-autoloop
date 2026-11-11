@@ -404,15 +404,20 @@ function claimNext(draft: Draft, worker: string, claim: string) {
   const runs = rows(draft.view, "runs", { state: ["queued", "claimed"] });
   const claimed = runs.filter((run) => run.state === "claimed");
   const groupLimit = (group: string) => draft.rules.rules.find((rule) => rule.group === group)?.parallel ?? 1;
-  const claimable = (run: Row) =>
-    run.state === "queued" &&
-    agents.includes(ruleNamed(draft, run.rule)?.to ?? "") &&
-    Date.parse(run.not_before) <= draft.now &&
-    ruleNamed(draft, run.rule) &&
-    !draft.view.get("config", issueKey(run.rule, run.lane))?.appHandoff &&
-    !rows(draft.view, "runs", { rule: run.rule, lane: run.lane, state: "queued", session_blocked: 1 }, 1).length &&
-    !claimed.some((other) => other.grp === run.grp && other.lane === run.lane) &&
-    claimed.filter((other) => other.grp === run.grp).length < groupLimit(run.grp);
+  const claimable = (run: Row) => {
+    const disposition = draft.view.get("config", issueKey(run.rule, run.lane));
+    return (
+      run.state === "queued" &&
+      agents.includes(ruleNamed(draft, run.rule)?.to ?? "") &&
+      Date.parse(run.not_before) <= draft.now &&
+      ruleNamed(draft, run.rule) &&
+      !disposition?.appHandoff &&
+      !disposition?.localDebug &&
+      !rows(draft.view, "runs", { rule: run.rule, lane: run.lane, state: "queued", session_blocked: 1 }, 1).length &&
+      !claimed.some((other) => other.grp === run.grp && other.lane === run.lane) &&
+      claimed.filter((other) => other.grp === run.grp).length < groupLimit(run.grp)
+    );
+  };
   // The same claim again means the answer got lost: it gets back the run it already has.
   const held = claimed.find((run) => run.claim === claim && workerOf(draft.view, run) === worker);
   const run = held ?? runs.find(claimable);
@@ -865,6 +870,8 @@ const HANDLERS: Record<string, (draft: Draft, ...args: any[]) => unknown> = {
         "app-handoff",
         "app-note",
         "app-return",
+        "local-debug-start",
+        "local-debug-return",
         "set-display-status",
         "add-progress",
         "edit-progress",
@@ -950,9 +957,39 @@ const HANDLERS: Record<string, (draft: Draft, ...args: any[]) => unknown> = {
       }
       return { ok: true };
     }
+    if (action === "local-debug-start" || action === "local-debug-return") {
+      const { name, original, repo } = given;
+      if (typeof name !== "string" || !/^[a-z][a-z0-9-]{0,99}$/.test(name)) throw new InputError("仓库名称不正确");
+      const debug = current?.localDebug;
+      if (action === "local-debug-return") {
+        if (debug?.name !== name || debug.id !== given.handoff) throw new Conflict("本地调试状态已变化，请刷新");
+        put(draft, "config", key, { rule, subject, localDebug: null });
+        return { ok: true };
+      }
+      if (debug?.name === name) return { localDebug: debug };
+      if (debug || current?.closed || runs.some(({ state }) => state === "claimed" || state === "unknown"))
+        throw new Conflict("请先结束当前执行或交接，再接手本地调试");
+      if (
+        typeof original !== "string" ||
+        !original.startsWith("refs/heads/") ||
+        original.length > 500 ||
+        typeof repo !== "string" ||
+        !repo.startsWith("/") ||
+        repo.length > 4096
+      )
+        throw new InputError("找不到原项目当前分支");
+      const localDebug = { id: draft.seq, name, original, repo };
+      put(draft, "config", key, { rule, subject, localDebug });
+      return { localDebug };
+    }
     if (action === "app-handoff") {
       if (runs.some(({ session_blocked }) => session_blocked)) throw new Conflict("请先重试被阻塞的原会话");
-      if (current?.closed || current?.appHandoff || runs.some((run) => ["claimed", "unknown"].includes(run.state)))
+      if (
+        current?.closed ||
+        current?.appHandoff ||
+        current?.localDebug ||
+        runs.some((run) => ["claimed", "unknown"].includes(run.state))
+      )
         throw new Conflict("请等当前轮次结束，再转 App 接手");
       const run = runs.find(({ id }) => id === given.run);
       if (
@@ -970,23 +1007,22 @@ const HANDLERS: Record<string, (draft: Draft, ...args: any[]) => unknown> = {
       return { ok: true };
     }
     if (action === "app-note" || action === "app-return") {
+      if (action === "app-return" && current?.localDebug) throw new Conflict("请先把本地调试分支交回任务工作区");
       const handoff = current?.appHandoff;
       if (!handoff || handoff.id !== given.handoff) throw new Conflict("App 接手记录已变化，请刷新");
       const records = localRecordsOf(current);
+      const sessionOnly = action === "app-return" && Array.isArray(given.records) && given.records.length === 0;
       let text = typeof reason === "string" ? reason.trim() : "";
       if (action === "app-return" && given.records !== undefined) {
-        if (
-          !Array.isArray(given.records) ||
-          !given.records.length ||
-          given.records.some((id: unknown) => typeof id !== "string")
-        )
+        if (!Array.isArray(given.records) || given.records.some((id: unknown) => typeof id !== "string"))
           throw new InputError("请选择要交回的处理记录");
         const ids = new Set(given.records);
         const chosen = records.filter(({ id }) => ids.has(id));
         if (chosen.length !== ids.size) throw new Conflict("所选处理记录已变化，请刷新");
         text = chosen.map((record) => record.text).join("\n\n");
       }
-      if (!text || text.length > 4000) throw new InputError("请填写 4000 字以内的 App 操作结果");
+      if ((!text && !sessionOnly) || text.length > 4000) throw new InputError("请填写 4000 字以内的 App 操作结果");
+      if (sessionOnly) text = "直接续接原会话。请根据会话中已有的 App 操作和对话继续处理。";
       const note = { text, at: draft.at };
       if (action === "app-note") {
         const notes = handoff.notes ?? (handoff.note ? [handoff.note] : []);
@@ -1117,6 +1153,7 @@ const HANDLERS: Record<string, (draft: Draft, ...args: any[]) => unknown> = {
       if (current?.stage !== "testing")
         put(draft, "config", key, { rule, subject, stage: "testing", stageAt: draft.at });
     } else if (action === "close") {
+      if (current?.localDebug) throw new Conflict("请先交回本地调试的需求分支");
       if (current?.appHandoff) throw new Conflict("请先交回 App 接手任务");
       if (typeof reason !== "string" || !reason.trim() || reason.length > 500)
         throw new InputError("请填写 500 字以内的结案原因");
@@ -1145,13 +1182,25 @@ const HANDLERS: Record<string, (draft: Draft, ...args: any[]) => unknown> = {
     }
     return { ok: true };
   },
-  retrySession(draft, id) {
+  retrySession(draft, id, input?: { note?: unknown }) {
+    const note = input?.note;
+    if (note !== undefined && (typeof note !== "string" || note.length > 500))
+      throw new InputError("补充说明最多 500 字");
+    const detail = note?.trim();
     const run = draft.view.get("runs", id);
     if (!run) throw new NotFound("没有这一轮");
     const rule = ruleNamed(draft, run.rule);
     const issue = draft.view.get("config", issueKey(run.rule, run.lane));
     const session = run.pinned_session ?? run.session;
-    if (!rule?.parallel || !run.lane || !session || rule.to !== run.agent || issue?.closed || issue?.appHandoff)
+    if (
+      !rule?.parallel ||
+      !run.lane ||
+      !session ||
+      rule.to !== run.agent ||
+      issue?.closed ||
+      issue?.appHandoff ||
+      issue?.localDebug
+    )
       throw new Conflict("任务当前无法续接原会话");
     if (!run.session_blocked) {
       const same = rows(draft.view, "runs", { rule: run.rule, lane: run.lane });
@@ -1166,7 +1215,7 @@ const HANDLERS: Record<string, (draft: Draft, ...args: any[]) => unknown> = {
           type: "session.retry",
           subject: run.lane,
           summary: "负责人请求续办原会话",
-          detail: "核对当前进展，从未完成的步骤继续。已完成的操作不要重复执行。",
+          detail: detail || "核对当前进展，从未完成的步骤继续。已完成的操作不要重复执行。",
         },
         [run.rule],
       );
@@ -1175,6 +1224,21 @@ const HANDLERS: Record<string, (draft: Draft, ...args: any[]) => unknown> = {
       return;
     }
     if (run.state !== "queued") throw new Conflict("这轮没有可重试的原会话");
+    if (detail) {
+      const event = recordEvent(
+        draft,
+        sourceOf(draft.view, id) ?? SCHEDULE,
+        {
+          id: `session-retry:${draft.seq}`,
+          type: "session.retry",
+          subject: run.lane,
+          summary: "负责人补充续办说明",
+          detail,
+        },
+        [run.rule],
+      );
+      put(draft, "run_events", `${id}:${event}`, { run_id: id, event_id: event });
+    }
     put(draft, "runs", id, {
       state: "queued",
       attempts: run.attempts + 1,

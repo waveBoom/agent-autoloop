@@ -67,6 +67,16 @@ test("the prompt says what to do and how to end, but not what anyone wrote", () 
   assert.ok(!text.includes('"events"'), "a rule that can't emit isn't offered it");
 });
 
+test("test branch delivery reads the workflow cwd configuration and asks about missing targets", () => {
+  const text = promptFor(job() as any, "/tmp/ctx.json");
+  assert.ok(text.includes("~/x/test-delivery.json"));
+  assert.ok(text.includes("工作流 cwd"));
+  assert.ok(text.includes("repositories"));
+  assert.ok(text.includes("testBranch"));
+  assert.ok(text.includes("禁止猜测 test"));
+  assert.ok(text.includes("通过 ask 向本人确认"));
+});
+
 test("the prompt mentions what this run is carrying on, and what it may emit", () => {
   const text = promptFor(
     job({
