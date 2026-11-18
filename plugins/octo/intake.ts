@@ -89,7 +89,7 @@ export function intake(db: DatabaseSync, services: Services) {
   );
 
   return async ({ channel, sender, message, text }: ChatTurn): Promise<string | undefined> => {
-    const command = /^\/(提需求|确认提需求)(?:\s+([\s\S]*))?$/.exec(text.trim());
+    const command = /^\/(提需求|直接提需求|确认提需求)(?:\s+([\s\S]*))?$/.exec(text.trim());
     if (!command) return;
     if (!channel || !sender || !message) return "无法核实这条 Octo 消息的来源。";
     const input = command[2]?.trim() ?? "";
@@ -137,7 +137,7 @@ export function intake(db: DatabaseSync, services: Services) {
       return issueReply({ id: row.issue!, url: row.url ?? undefined, identifier: row.identifier ?? undefined });
     if (row.state === "sending") return pending;
     if (!row.assignee_uid || !row.assignee_name) return "这份旧草稿缺少指派人，请重新提交需求并指定指派人。";
-    if (!confirming)
+    if (command[1] === "提需求")
       return `需求草稿：${row.title}\n指派给：${row.assignee_name}\n\n${row.description}\n\n核对后发送 /确认提需求 ${reference}`;
     if (services.checkProject && !services.checkProject(row.description))
       return "草稿的项目规则无法核实，请补清项目后重新提交。";

@@ -36,9 +36,28 @@ test("local debugging holds queued work until the matching handoff returns", () 
   }
 });
 
+test("an App handoff can close directly without creating a continuation", () => {
+  const world = new World();
+  const issue = { rule: "one", subject: "issue-app-close" };
+  try {
+    world.call("ingest", "app", { id: "app-close", type: "one", subject: issue.subject });
+    const run = world.call("claimNext", "w1", "start");
+    world.call("started", run.run, run.token, { session: "app-session", link: "codex://threads/app-session" });
+    world.finish(run.run, { outcome: "done" });
+    world.call("issueDisposition", { ...issue, action: "app-handoff", run: run.run });
+    world.call("issueDisposition", { ...issue, action: "close", reason: "App 中已完成" });
+    const disposition = world.view.get("config", `issue:${JSON.stringify([issue.rule, issue.subject])}`);
+    assert.equal(disposition?.closed, true);
+    assert.equal(disposition?.appHandoff, null);
+    assert.equal(world.call("claimNext", "w1", "after-close"), null);
+  } finally {
+    world.view.close();
+  }
+});
+
 test("App handoff pauses work and lets the resumed Agent resolve only verified task cards", () => {
   const world = new World();
-  const issue = { rule: "one", subject: "issue-1" };
+  const issue = { rule: "one", subject: "loop:workspace:issue-1" };
   const update = (action: string, detail: object) => world.call("issueDisposition", { ...issue, action, ...detail });
   const claim = (id: string) => world.call("claimNext", "w1", id);
   try {
@@ -56,6 +75,7 @@ test("App handoff pauses work and lets the resumed Agent resolve only verified t
     update("app-handoff", { run: first.run });
     const key = `issue:${JSON.stringify([issue.rule, issue.subject])}`;
     const handoff = world.view.get("config", key)?.appHandoff.id;
+    assert.equal(world.view.get("config", key)?.stage, "coding");
     const { localDebug } = update("local-debug-start", {
       name: "web",
       original: "refs/heads/main",

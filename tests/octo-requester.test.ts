@@ -3,14 +3,55 @@ import assert from "node:assert/strict";
 import { DatabaseSync } from "node:sqlite";
 import test from "node:test";
 import {
+  businessClarificationNotice,
   clarificationNotification,
   milestoneNotification,
   notification,
   rememberObservedRequester,
+  rememberDeclaredRequester,
+  declaredRequesterName,
   requesterIssues,
   requesterProgress,
   startNotification,
 } from "../plugins/octo/requester.ts";
+
+test("business clarification targets the declared requester and deduplicates the same request", async () => {
+  using db = new DatabaseSync(":memory:");
+  const issue = {
+    id: "uuid",
+    workspace: "adm",
+    summary: "ADM-268 导出调整",
+    link: "https://example.test/fleet/adm/issues/ADM-268",
+  };
+  rememberObservedRequester(db, { workspace: issue.workspace, issue: issue.id, sender: "creator" });
+  rememberDeclaredRequester(db, issue.workspace, issue.id, "requester");
+  const notice = businessClarificationNotice(db, issue, "请上传 PG 模板");
+  assert.equal(notice.sender, "requester");
+  assert.match(notice.text, /请在原 Issue 评论补充：请上传 PG 模板/);
+  assert.ok(notice.text.includes(issue.link));
+  assert.equal(await notice.send(async () => "123"), "123");
+  assert.equal(
+    await businessClarificationNotice(db, issue, "请上传 PG 模板").send(async () => {
+      throw new Error("重复发送");
+    }),
+    "123",
+  );
+});
+
+test("a declared requester overrides an already recorded creator for notifications", () => {
+  using db = new DatabaseSync(":memory:");
+  const issue = { id: "uuid", workspace: "adm", label: "ADM-266", cycle: 1 };
+  const route = { intakeChannel: "intake", requesterChannel: "notify" };
+  assert.equal(declaredRequesterName("正文\n提需人：王浩阳 通知渠道：群:example")?.name, "王浩阳");
+  assert.equal(declaredRequesterName("## 提需人\n- 提需人：王浩阳\n- 通知渠道：群:example")?.name, "王浩阳");
+  assert.equal(declaredRequesterName("1. **提需人**：王浩阳")?.name, "王浩阳");
+  assert.equal(declaredRequesterName("- 提需人：王浩阳\n* 提需人：另一人")?.name, "");
+  rememberObservedRequester(db, { workspace: "adm", issue: "uuid", sender: "creator" });
+  rememberDeclaredRequester(db, "adm", "uuid", "requester");
+  assert.equal(milestoneNotification(db, issue, "test", route).sender, "requester");
+  rememberDeclaredRequester(db, "adm", "uuid", null);
+  assert.throws(() => milestoneNotification(db, issue, "test", route), /提需人/);
+});
 
 test("milestone notices identify the verified requester and deduplicate by stage and feedback cycle", async () => {
   using db = new DatabaseSync(":memory:");
@@ -30,6 +71,10 @@ test("milestone notices identify the verified requester and deduplicate by stage
   assert.match(release.text, /Issue 标题：调整日报导出/);
   assert.equal(await release.send(send), "2");
   assert.equal(await milestoneNotification(db, { ...issue, cycle: 2 }, "test", route).send(send), "3");
+  const api = milestoneNotification(db, issue, "test", route, "https://api.example.test/", "这是 API 地址\n请验证接口");
+  assert.match(api.text, /测试地址：https:\/\/api\.example\.test\/\n测试说明：这是 API 地址 请验证接口/);
+  assert.equal(await api.send(send), "4");
+  assert.equal(await api.send(send), "4");
 });
 
 test("a direct Octo Issue uses its verified creator without masquerading as a Bot submission", async () => {
@@ -210,7 +255,10 @@ test("a start notice goes once to the verified original requester in the configu
   db.exec(`CREATE TABLE octo_intake (issue TEXT, sender TEXT, state TEXT, url TEXT, channel TEXT);
     INSERT INTO octo_intake VALUES ('task-1', 'person-1', 'created', NULL, 'intake-thread')`);
   const route = { intakeChannel: "intake-thread", requesterChannel: "notice-thread" };
-  assert.equal(startNotification(db, "task-1", { ...route, intakeChannel: "other-thread" }, "ADM-12"), undefined);
+  assert.equal(
+    startNotification(db, "task-1", { ...route, intakeChannel: "other-thread" }, "ADM-12")?.sender,
+    "person-1",
+  );
   assert.equal(startNotification(db, "unknown-task", route, "ADM-12"), undefined);
   const link = "https://example.invalid/issues/ADM-12";
   const notice = startNotification(db, "task-1", route, "ADM-12", link, undefined, "核对报表字段")!;

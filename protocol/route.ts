@@ -18,11 +18,11 @@ export function routeCandidates(rules: Rules, title: string, alias?: string): st
     .map((rule) => rule.name);
 }
 
-export function issueRouteCandidates(rules: Rules, title: string, detail: string) {
-  const declarations = [...detail.matchAll(/^\s*项目[：:]\s*([^\r\n]+)$/gm)].map((match) => match[1].trim());
-  const unique = [
-    ...new Set(declarations.flatMap((line) => line.split(/[、,，]/)).map((name) => name.trim().toLowerCase())),
-  ];
+const projectDeclarations = (detail: string) =>
+  [...detail.matchAll(/^[ \t]*项目[：:][ \t]*([^\r\n]+)$/gm)].map((match) => match[1].trim());
+
+function namedProjects(rules: Rules, names: string[]) {
+  const unique = [...new Set(names.map((name) => name.trim().toLowerCase()))];
   if (unique.length) {
     const matched = new Set<string>();
     for (const name of unique) {
@@ -35,5 +35,39 @@ export function issueRouteCandidates(rules: Rules, title: string, detail: string
     }
     return [...matched];
   }
-  return routeCandidates(rules, `${title}\n${detail}`);
+  return [];
+}
+
+export function issueRouteCandidates(rules: Rules, title: string, detail: string) {
+  const declarations = projectDeclarations(detail);
+  return declarations.length
+    ? namedProjects(
+        rules,
+        declarations.flatMap((line) => line.split(/[、,，]/)),
+      )
+    : routeCandidates(rules, `${title}\n${detail}`);
+}
+
+export function declaredIssueRoutes(rules: Rules, detail: string, labels: string[], title = "") {
+  const services = labels.filter((label) => /^svc\//i.test(label)).map((label) => label.slice(4));
+  const declarations = projectDeclarations(detail).flatMap((line) => line.split(/[、,，]/));
+  const byLabel = namedProjects(rules, services);
+  const byBody = namedProjects(rules, declarations);
+  if ((services.length && !byLabel.length) || (declarations.length && !byBody.length)) return [];
+  if (
+    byLabel.length &&
+    byBody.length &&
+    (byLabel.length !== byBody.length || byLabel.some((rule) => !byBody.includes(rule)))
+  )
+    return [];
+  if (services.length || declarations.length) return byLabel.length ? byLabel : byBody;
+  return rules.rules
+    .filter(eventRule)
+    .filter((rule) =>
+      rule.aliases?.some((alias) => {
+        const escaped = alias.trim().replace(/[.*+?^\${}()|[\]\\]/g, "\\$&");
+        return escaped && new RegExp(`(?<![a-z0-9_-])${escaped}(?![a-z0-9_-])`, "i").test(title);
+      }),
+    )
+    .map((rule) => rule.name);
 }

@@ -3,7 +3,41 @@ import assert from "node:assert/strict";
 import { test } from "node:test";
 import { createHandler } from "../kernel/http.ts";
 import { digest } from "../kernel/credentials.ts";
-import { environment, World } from "../sim/world.ts";
+import { environment, rules as fixtureRules, World } from "../sim/world.ts";
+
+test("a clarification uses the original issue and does not create an approval card", () => {
+  const world = new World();
+  const subject = "loop:workspace:issue";
+  try {
+    world.call("rules", {
+      ...fixtureRules,
+      rules: [{ ...fixtureRules.rules[0], when: { source: "app", types: ["task.created", "task.comment"] } }],
+    });
+    const original = {
+      id: "original",
+      type: "task.created",
+      subject,
+      summary: "ADM-268 导出调整",
+      link: "https://example.test/issues/ADM-268",
+    };
+    world.call("ingest", "app", original);
+    const job = world.call("claimNext", "w1", "clarify");
+    const result = { outcome: "done", requesterClarification: "请补 PG 模板" };
+    assert.deepEqual(world.finish(job.run, result).clarification, {
+      source: "app",
+      subject,
+      summary: original.summary,
+      link: original.link,
+      text: result.requesterClarification,
+    });
+    assert.equal(world.view.get("cards", 1), undefined);
+    assert.equal(world.call("finish", job.run, job.token, result).clarification, undefined);
+    world.call("ingest", "app", { id: "reply", type: "task.comment", subject, detail: "已补模板" });
+    assert.equal(world.call("claimNext", "w1", "continue").context.events[0].type, "task.comment");
+  } finally {
+    world.view.close();
+  }
+});
 
 test("Full Access preserves the plan gate while using the configured runtime permissions", () => {
   const world = new World();
@@ -275,6 +309,115 @@ test("only an owner's approval of the current plan enables editing for its conti
     const followup = world.call("claimNext", "w1", "fifth");
     assert.equal(followup.agent.access, "read");
     assert.equal(followup.context.approvedPlan, undefined);
+  } finally {
+    world.view.close();
+  }
+});
+
+test("test branch approval queues the merge before notification", async () => {
+  const world = new World();
+  const subject = "loop:adm:task-1";
+  const rule = "开发";
+  const targets = [
+    {
+      alias: "web",
+      taskBranch: "fea_ADM257",
+      branch: "develop",
+      commit: "a".repeat(40),
+      testAddress: "https://web.example.test/",
+    },
+    {
+      alias: "api",
+      taskBranch: "fea_ADM257",
+      branch: "develop",
+      commit: "b".repeat(40),
+      testAddress: "https://api.example.test/",
+    },
+  ];
+  const key = `issue:${JSON.stringify([rule, subject])}`;
+  const stage = () => world.view.get("config", key);
+  const record = (action: string, detail = {}) => world.call("issueDisposition", { rule, subject, action, ...detail });
+  const event = (id: string, type: string) =>
+    world.call("ingest", "app", { id, type, subject, summary: "ADM-1 示例任务" });
+  const start = (id: string) => {
+    const job = world.call("claimNext", "w1", id);
+    world.call("started", job.run, job.token, {});
+    return job.run;
+  };
+  try {
+    world.call(
+      "rules",
+      parseRules(
+        JSON.stringify({
+          sources: { app: { name: "来源" } },
+          agents: { dev: { name: "开发", worker: "w1", use: "codex", access: "edit" } },
+          rules: [
+            {
+              name: rule,
+              when: { source: "app", types: ["task.created", "task.comment"] },
+              to: "dev",
+              cwd: "/work",
+              prompt: "处理",
+              parallel: 1,
+              planApproval: true,
+            },
+          ],
+        }),
+        0,
+        "UTC",
+      ),
+    );
+    event("created", "task.created");
+    assert.equal(stage()?.stage, "accepted");
+    const planning = start("planning");
+    world.finish(planning, {
+      outcome: "done",
+      ask: [
+        {
+          key: "development-plan",
+          title: "方案",
+          text: "修改入口",
+          repositories: ["web", "api"],
+          options: ["确认方案和范围", "退回修改"],
+        },
+      ],
+    });
+    assert.equal(stage()?.stage, "plan_review");
+    world.call("answer", 1, { by: "本人", choice: 0 });
+    const coding = start("coding");
+    assert.equal(stage()?.stage, "coding");
+    world.finish(coding, {
+      outcome: "done",
+      testDelivery: targets,
+    });
+    const delivery = stage()?.reviewCard;
+    assert.equal(stage()?.stage, "test_merge_review");
+    const card = world.view.get("cards", delivery);
+    assert.match(
+      card?.text ?? "",
+      /仓库：web\n任务分支：fea_ADM257[^\n]*\n测试分支：develop\n测试地址：https:\/\/web\.example\.test\//,
+    );
+    assert.match(
+      card?.text ?? "",
+      /仓库：api\n任务分支：fea_ADM257[^\n]*\n测试分支：develop\n测试地址：https:\/\/api\.example\.test\//,
+    );
+    assert.equal(world.call("answer", delivery, { by: "本人", choice: 0 }).notifyIssue, undefined);
+    const merge = world.call("claimNext", "w1", "merge");
+    assert.deepEqual(merge.context.testDelivery, targets);
+    assert.equal(world.finish(merge.run, { outcome: "failed", error: "推送失败" }).notifyIssue, undefined);
+    assert.equal(stage()?.stage, "test_merging");
+    world.advance(60 * 60_000);
+    const retry = world.call("claimNext", "w1", "retry-merge");
+    assert.deepEqual(retry.context.testDelivery, merge.context.testDelivery);
+    const finished = world.finish(retry.run, {
+      outcome: "done",
+      testBranchesPushed: ["develop"],
+      testRepositoriesPushed: ["web", "api"],
+    });
+    assert.equal(finished.notifyIssue, "ADM-1");
+    assert.equal(stage()?.stage, "test_approved");
+    record("test-notified", { receipt: "auto-1", expectedStageAt: stage()?.stageAt });
+    assert.equal(stage()?.stage, "testing");
   } finally {
     world.view.close();
   }

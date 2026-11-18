@@ -7,6 +7,7 @@ import { test } from "node:test";
 import { collectOcto, listOcto, waitForOctoPoll, type OctoState, type OctoTask } from "../cli/collect-octo.ts";
 import { parseRules } from "../protocol/rules.ts";
 import { issueSelector } from "../cli/collect-octo.ts";
+import { declaredIssueRoutes } from "../protocol/route.ts";
 
 const rules = parseRules(
   JSON.stringify({
@@ -28,6 +29,12 @@ const rules = parseRules(
 );
 const scope = { workspaceId: "workspace", assigneeUid: "user", hubUrl: "http://127.0.0.1:3350" };
 
+test("an explicit project alias in the title routes without treating API in the body as a project", () => {
+  assert.deepEqual(declaredIssueRoutes(rules, "需要修改 API", [], "ADM 导出调整"), ["adm"]);
+  assert.deepEqual(declaredIssueRoutes(rules, "需要修改 API", [], "下载异常"), []);
+  assert.deepEqual(declaredIssueRoutes(rules, "", ["svc/tvm"], "ADM 导出调整"), ["tvm"]);
+});
+
 test("a manual trigger wakes the watcher during its delay and is not lost during a poll", async (t) => {
   const fixture = mkdtempSync(join(tmpdir(), "octo-trigger-"));
   t.after(() => rmSync(fixture, { recursive: true, force: true }));
@@ -42,6 +49,7 @@ test("a manual trigger wakes the watcher during its delay and is not lost during
 const task = (id: string, title: string, status = "todo"): OctoTask => ({
   task_id: id,
   title,
+  labels: (title.match(/\b(?:adm|tvm)\b/g) ?? []).map((name) => `svc/${name}`),
   status,
   description: "",
   url: "https://example.invalid/issues/" + id,
@@ -92,6 +100,39 @@ test("explicit collection adds a route without replaying existing events or chan
   assert.equal(sent.filter((item) => item.startsWith("tvm ") && item.includes(":comment:")).length, 2);
 });
 
+test("manual automatic routing picks up only unseen comments for an admitted Issue", async () => {
+  let state: OctoState = {
+    version: 1,
+    scope,
+    baselineAt: 0,
+    tasks: { chosen: { route: { rule: "adm", source: "adm" }, created: true, comments: ["seen"] } },
+  };
+  const sent: string[] = [];
+  const input = {
+    scope,
+    rules,
+    tasks: [task("chosen", "adm request")],
+    selectedIssue: "chosen",
+    routes: {},
+    now: 1,
+    save: (next: OctoState) => {
+      state = next;
+    },
+    emit: async (_route: unknown, event: { id: string }) => {
+      sent.push(event.id);
+    },
+    comments: async () =>
+      ["seen", "new"].map((comment_id) => ({
+        comment_id,
+        content: comment_id,
+        created_at: "2026-11-10T00:00:00Z",
+      })),
+  };
+  assert.equal((await collectOcto(state, input)).comments, 1);
+  assert.equal((await collectOcto(state, input)).comments, 0);
+  assert.deepEqual(sent, ["loop:workspace:chosen:comment:new"]);
+});
+
 test("an unclear Issue is deferred with a clarification and is retried after the project is supplied", async () => {
   let state: OctoState = { version: 1, scope, baselineAt: 0, tasks: {} };
   const sent: string[] = [];
@@ -112,7 +153,7 @@ test("an unclear Issue is deferred with a clarification and is retried after the
       pending.push(task_id);
     },
   };
-  const issue = task("unclear", "下载错误");
+  const issue = { ...task("unclear", "下载错误"), description: "旧的 tvm API 仅供参考" };
   assert.equal((await collectOcto(state, { ...common, tasks: [issue] })).created, 0);
   assert.deepEqual(pending, ["unclear"]);
   assert.deepEqual(sent, []);
@@ -121,6 +162,12 @@ test("an unclear Issue is deferred with a clarification and is retried after the
     1,
   );
   assert.deepEqual(sent, ["loop:workspace:unclear:created"]);
+  const labeled = { ...issue, task_id: "labeled", labels: ["svc/adm", "tech/backend"] };
+  assert.equal((await collectOcto(state, { ...common, tasks: [labeled] })).created, 1);
+  assert.equal(sent.at(-1), "loop:workspace:labeled:created");
+  const conflicting = { ...labeled, task_id: "conflict", description: "项目：tvm" };
+  assert.equal((await collectOcto(state, { ...common, tasks: [conflicting] })).created, 0);
+  assert.equal(pending.at(-1), "conflict");
 });
 
 test("an explicit Issue bypasses the historical baseline without replaying the create or other issues", async () => {
@@ -145,9 +192,7 @@ test("an explicit Issue bypasses the historical baseline without replaying the c
     emit: async (_route: unknown, event: { id: string }) => {
       sent.push(event.id);
     },
-    comments: async () => {
-      throw new Error("direct intake should not replay comments");
-    },
+    comments: async () => [{ comment_id: "historical", content: "", created_at: "2026-11-08T00:00:00Z" }],
   };
   assert.equal((await collectOcto(state, input)).created, 1);
   assert.equal((await collectOcto(state, input)).created, 0);

@@ -30,6 +30,13 @@ export function addUsage(total: Usage | undefined, more: Usage | undefined): Usa
     if (more[field] !== undefined) result[field] = (result[field] ?? 0) + more[field];
   return result;
 }
+export type TestDeliveryTarget = {
+  alias: string;
+  branch: string;
+  commit: string;
+  taskBranch?: string;
+  testAddress?: string;
+};
 export type Result = {
   outcome: "done" | "nothing" | "failed" | "cancelled";
   summary?: string;
@@ -37,7 +44,11 @@ export type Result = {
   session?: string;
   usage?: Usage;
   testBranchesPushed?: string[];
+  testRepositoriesPushed?: string[];
+  selfTestPassed?: true;
+  testDelivery?: TestDeliveryTarget[];
   sessionBlocked?: true;
+  requesterClarification?: string;
   ask?: Ask[];
   notice?: Notice[];
   resolve?: { card: number; reason: string }[];
@@ -180,7 +191,11 @@ export function parseResult(input: unknown): Result {
       "later",
       "events",
       "testBranchesPushed",
+      "testRepositoriesPushed",
+      "selfTestPassed",
+      "testDelivery",
       "sessionBlocked",
+      "requesterClarification",
     ])
   ) {
     throw new InputError("结果里有不认识的字段");
@@ -192,8 +207,52 @@ export function parseResult(input: unknown): Result {
     throw new InputError("summary、error、session 最多 500 字");
   }
   if (!validUsage(result.usage)) throw new InputError("usage 要是对象，里面要是有限的非负数字");
+  if (
+    result.requesterClarification !== undefined &&
+    (result.outcome !== "done" ||
+      typeof result.requesterClarification !== "string" ||
+      !result.requesterClarification.trim() ||
+      result.requesterClarification.length > 1000)
+  )
+    throw new InputError("补资料说明只能用于已结束的轮次，须为 1000 字以内的文字");
   if (result.sessionBlocked !== undefined && (result.sessionBlocked !== true || result.outcome !== "failed"))
     throw new InputError("原会话阻塞回执无效");
+  if (result.selfTestPassed !== undefined && (result.selfTestPassed !== true || result.outcome !== "done"))
+    throw new InputError("自测通过回执无效");
+  if (
+    result.testDelivery !== undefined &&
+    (result.outcome !== "done" ||
+      !listOf(
+        result.testDelivery,
+        20,
+        (item) =>
+          !!item &&
+          only(item, ["alias", "branch", "commit", "taskBranch", "testAddress"]) &&
+          typeof item.alias === "string" &&
+          /^[a-z][a-z0-9_-]{0,99}$/.test(item.alias) &&
+          typeof item.branch === "string" &&
+          /^[A-Za-z0-9][A-Za-z0-9._/-]{0,149}$/.test(item.branch) &&
+          typeof item.commit === "string" &&
+          /^(?:[a-f0-9]{40}|[a-f0-9]{64})$/.test(item.commit) &&
+          (item.taskBranch === undefined ||
+            (typeof item.taskBranch === "string" && /^[A-Za-z0-9][A-Za-z0-9._/-]{0,149}$/.test(item.taskBranch))) &&
+          (item.testAddress === undefined ||
+            (typeof item.testAddress === "string" && /^(?:POST )?https:\/\/[^\s]{1,500}$/.test(item.testAddress))),
+      ) ||
+      !(result.testDelivery as unknown[]).length)
+  )
+    throw new InputError("提测范围回执无效");
+  if (
+    result.testRepositoriesPushed !== undefined &&
+    (!result.testBranchesPushed ||
+      !Array.isArray(result.testRepositoriesPushed) ||
+      result.testRepositoriesPushed.length < 1 ||
+      result.testRepositoriesPushed.length > 20 ||
+      !result.testRepositoriesPushed.every(
+        (alias) => typeof alias === "string" && /^[a-z][a-z0-9_-]{0,99}$/.test(alias),
+      ))
+  )
+    throw new InputError("测试仓库回执无效");
   if (
     result.testBranchesPushed !== undefined &&
     (!Array.isArray(result.testBranchesPushed) ||

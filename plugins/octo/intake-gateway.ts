@@ -1,4 +1,5 @@
 import { spawn } from "node:child_process";
+import { createHash } from "node:crypto";
 import { closeSync, existsSync, openSync, readFileSync } from "node:fs";
 import { dirname, join } from "node:path";
 import { DatabaseSync } from "node:sqlite";
@@ -21,6 +22,10 @@ export type Settings = {
   taskUrlTemplate?: string;
 };
 type Row = Record<string, unknown>;
+const intakeCommand = /^\/(?:提需求|直接提需求|确认提需求)(?:\s|$)/;
+const supplementCommand = /^\/补充内容(?:\s|$)/;
+const previewCommand = /^\/预览补充(?:\s|$)/;
+const confirmCommand = /^\/确认待提交(?:\s|$)/;
 
 async function cli(settings: Settings, args: string[], body?: Row): Promise<unknown> {
   return new Promise((resolve, reject) => {
@@ -91,7 +96,7 @@ export async function isWorkspaceMember(settings: Settings, sender: string) {
   return false;
 }
 
-async function resolveAssignee(settings: Settings, value: string) {
+export async function resolveAssignee(settings: Settings, value: string) {
   const names = new Map<string, { uid: string; name: string }>();
   for await (const member of workspaceMembers(settings)) {
     if (member.uid === value) return member;
@@ -143,7 +148,7 @@ export function gatewayIntake(
       },
     })(turn);
   return async (turn: ChatTurn) => {
-    if (turn.channel !== settings.channelId || !/^\/(?:提需求|确认提需求)(?:\s|$)/.test(turn.text.trim())) return;
+    if (!intakeCommand.test(turn.text.trim())) return;
     try {
       return await handle(turn);
     } catch (error) {
@@ -151,6 +156,126 @@ export function gatewayIntake(
       return "暂时无法处理需求，请联系流程负责人核对工作区权限或答疑服务。";
     }
   };
+}
+
+async function supplementIssue(db: DatabaseSync, settings: Settings, turn: ChatTurn) {
+  const request = /^\/补充内容\s+([A-Z][A-Z0-9_-]{0,69}-\d{1,9})\s+([\s\S]+)$/i.exec(turn.text.trim());
+  if (!request || request[2].length > 8000) return "请发送 /补充内容 Issue编号 内容，最多 8000 字。";
+  const [, rawId, content] = request;
+  const identifier = rawId.toUpperCase();
+  if (!(await isWorkspaceMember(settings, turn.sender))) return "只有目标工作区的成员可以补充内容。";
+  const response = (await cli(settings, ["task", "get", identifier])) as Row;
+  const issue = (response?.data ?? response) as Row;
+  const id = issue?.task_id ?? issue?.id;
+  if (
+    issue?.workspace_id !== settings.workspaceId ||
+    issue.identifier !== identifier ||
+    typeof id !== "string" ||
+    !/^[a-f0-9]{8}(?:-[a-f0-9]{4}){3}-[a-f0-9]{12}$/i.test(id)
+  )
+    return "找不到此工作区内的 Issue，请核对编号。";
+  db.exec(`PRAGMA busy_timeout=3000;
+    CREATE TABLE IF NOT EXISTS octo_issue_supplements (
+      channel TEXT NOT NULL, message TEXT NOT NULL, sent INTEGER NOT NULL DEFAULT 0,
+      PRIMARY KEY (channel, message)
+    )`);
+  const done = `已将补充内容追加到 ${identifier} 的评论。`;
+  const pending = "评论发送结果待核对，请先查看原 Issue。";
+  if (
+    !db
+      .prepare("INSERT OR IGNORE INTO octo_issue_supplements (channel, message) VALUES (?,?)")
+      .run(turn.channel, turn.message).changes
+  )
+    return db
+      .prepare("SELECT sent FROM octo_issue_supplements WHERE channel=? AND message=?")
+      .get(turn.channel, turn.message)?.sent
+      ? done
+      : pending;
+  try {
+    await cli(settings, ["task", "comment", "create", id, "--data", "@-"], { content });
+    db.prepare("UPDATE octo_issue_supplements SET sent=1 WHERE channel=? AND message=?").run(
+      turn.channel,
+      turn.message,
+    );
+    return done;
+  } catch {
+    return pending;
+  }
+}
+
+function prepareConfirmations(db: DatabaseSync) {
+  db.exec(`PRAGMA busy_timeout=3000; PRAGMA synchronous=FULL;
+    CREATE TABLE IF NOT EXISTS octo_comment_drafts (
+      reference TEXT PRIMARY KEY, channel TEXT NOT NULL, sender TEXT NOT NULL, message TEXT NOT NULL,
+      issue TEXT NOT NULL, content TEXT NOT NULL, submitted INTEGER NOT NULL DEFAULT 0
+    );
+    CREATE TABLE IF NOT EXISTS octo_chat_confirmations (
+      channel TEXT NOT NULL, sender TEXT NOT NULL, message TEXT NOT NULL, reference TEXT NOT NULL,
+      PRIMARY KEY (channel, sender, message)
+    )`);
+}
+
+async function previewComment(db: DatabaseSync, settings: Settings, turn: ChatTurn) {
+  const match = /^\/预览补充\s+([A-Z][A-Z0-9_-]{0,69}-\d{1,9})\s+([\s\S]+)$/i.exec(turn.text.trim());
+  if (!match || match[2].length > 8000) return "请提供 Issue 编号和不超过 8000 字的补充内容。";
+  if (!(await isWorkspaceMember(settings, turn.sender))) return "只有目标工作区的成员可以补充内容。";
+  prepareConfirmations(db);
+  const reference = createHash("sha256")
+    .update(JSON.stringify(["comment", turn.channel, turn.sender, turn.message]))
+    .digest("hex")
+    .slice(0, 24);
+  const issue = match[1].toUpperCase();
+  const content = match[2].replace(/[@＠]/g, "[at]");
+  db.prepare(
+    "INSERT OR IGNORE INTO octo_comment_drafts (reference,channel,sender,message,issue,content) VALUES (?,?,?,?,?,?)",
+  ).run(reference, turn.channel, turn.sender, turn.message, issue, content);
+  const draft = db.prepare("SELECT issue,content,submitted FROM octo_comment_drafts WHERE reference=?").get(reference)!;
+  if (draft.submitted) return `已将补充内容追加到 ${draft.issue} 的评论。`;
+  return `准备向 ${draft.issue} 追加评论\n\n${draft.content}\n\n核对后回复「确认 ${reference}」。`;
+}
+
+async function confirmIssueAction(
+  db: DatabaseSync,
+  settings: Settings,
+  turn: ChatTurn,
+  summarize: (selection: string, turn: ChatTurn) => Promise<Draft>,
+) {
+  const match = /^\/确认待提交(?:[ \t]+([a-f0-9]{24}))?$/.exec(turn.text.trim());
+  if (!match) return "请回复「确认」或复制预览中的确认码。";
+  prepareConfirmations(db);
+  const key = [turn.channel, turn.sender, turn.message] as const;
+  const lookup = db.prepare("SELECT reference FROM octo_chat_confirmations WHERE channel=? AND sender=? AND message=?");
+  let reference: unknown = lookup.get(...key)?.reference ?? match[1];
+  if (!reference) {
+    const scope = [turn.channel, turn.sender] as const;
+    const pending = db
+      .prepare("SELECT reference FROM octo_comment_drafts WHERE channel=? AND sender=? AND submitted=0")
+      .all(...scope);
+    if (db.prepare("SELECT 1 FROM sqlite_master WHERE type='table' AND name='octo_intake'").get())
+      pending.push(
+        ...db.prepare("SELECT reference FROM octo_intake WHERE channel=? AND sender=? AND state='draft'").all(...scope),
+      );
+    if (!pending.length) return "当前会话没有你待确认的需求或评论。";
+    if (pending.length > 1) return "你有多条待确认内容，请回复对应预览里的「确认 确认码」。";
+    reference = pending[0].reference;
+  }
+  if (typeof reference !== "string") return "确认码无效。";
+  db.prepare("INSERT OR IGNORE INTO octo_chat_confirmations VALUES (?,?,?,?)").run(...key, reference);
+  const selected = lookup.get(...key)?.reference;
+  if (typeof selected !== "string") return "确认码无效。";
+  const draft = db
+    .prepare("SELECT * FROM octo_comment_drafts WHERE reference=? AND channel=? AND sender=?")
+    .get(selected, turn.channel, turn.sender);
+  if (!draft) return gatewayIntake(db, settings, summarize)({ ...turn, text: `/确认提需求 ${selected}` });
+  const done = `已将补充内容追加到 ${draft.issue} 的评论。`;
+  if (draft.submitted) return done;
+  const reply = await supplementIssue(db, settings, {
+    ...turn,
+    message: String(draft.message),
+    text: `/补充内容 ${draft.issue} ${draft.content}`,
+  });
+  if (reply === done) db.prepare("UPDATE octo_comment_drafts SET submitted=1 WHERE reference=?").run(selected);
+  return reply;
 }
 
 export function canReadGroupProgress(requesterChannel: unknown, turn: Pick<ChatTurn, "channel" | "channelType">) {
@@ -171,7 +296,10 @@ export async function handleGatewayIntake(
   const progress = /^\/(查进度|进度|查时间线)(?:\s+([\s\S]*))?$/.exec(command);
   const list = command === "/我的需求";
   const help = command === "/流程帮助" || command === "/help";
-  if (!progress && !list && !help && !/^\/(?:提需求|确认提需求)(?:\s|$)/.test(command)) return;
+  const supplement = supplementCommand.test(command);
+  const preview = previewCommand.test(command);
+  const confirm = confirmCommand.test(command);
+  if (!progress && !list && !help && !supplement && !preview && !confirm && !intakeCommand.test(command)) return;
   const configFile = join(dirname(bot.dataDir), "intake.json");
   if (!existsSync(configFile)) return;
   const local = JSON.parse(readFileSync(configFile, "utf8"));
@@ -179,18 +307,20 @@ export async function handleGatewayIntake(
   if (help)
     return [
       "Issue 流程命令",
-      "/提需求 指派给 姓名或UID：下一行填写需求，在建单子区生成草稿",
-      "/确认提需求 确认码：确认草稿并创建 Issue",
+      "也可以直接说「帮我查一下 ADM-268 的进度」或「给 ADM-268 补充一条：说明」。",
+      "/提需求 指派给 姓名或UID：下一行填写需求，生成草稿",
+      "/确认提需求 确认码：在原会话确认草稿并创建 Issue",
+      "/补充内容 Issue编号 内容：把内容追加为 Issue 评论",
       "/我的需求：查看自己最近提交的 10 条 Issue",
       "/查进度 Issue编号：查看受理时间和当前处理阶段",
       "/查时间线 Issue编号：查看排查用的详细执行记录",
+      "/采集 Issue编号：手动采集一条 Issue（仅审批人）",
       "/回复卡 Issue编号：查看卡号和选项（仅审批人）",
       "/回复卡 卡号 选项序号 [补充说明]：在审批群或子区提交回复",
       "/通知 Issue编号 提测|需求上线：通知需求方（仅审批人）",
       "/完成 Issue编号 [结案原因]：手动结案（仅审批人）",
       "/流程帮助：查看本菜单",
     ].join("\n");
-  if (!progress && !list && local.channelId !== turn.channel) return;
   const settings = { ...local, ...bot } as Settings;
   if (new URL(settings.apiUrl).origin !== local.apiOrigin) throw new Error("Octo 网关与配置不符");
   const dbPath = join(bot.dataDir, "intake.sqlite");
@@ -275,5 +405,14 @@ export async function handleGatewayIntake(
     if ((error as NodeJS.ErrnoException).code !== "EEXIST") throw error;
   }
   using db = new DatabaseSync(dbPath);
+  if (supplement || preview || confirm) {
+    try {
+      if (preview) return await previewComment(db, settings, turn);
+      if (confirm) return await confirmIssueAction(db, settings, turn, summarize);
+      return await supplementIssue(db, settings, turn);
+    } catch {
+      return "暂时无法核实工作区成员或 Issue，请稍后再试。";
+    }
+  }
   return await gatewayIntake(db, settings, summarize)(turn);
 }

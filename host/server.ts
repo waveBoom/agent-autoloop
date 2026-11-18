@@ -134,6 +134,11 @@ export function makeHandler(commit = "dev") {
     },
     stream: logStream,
     adapt: adaptWebhook,
+    notifyRequesterClarification(notice) {
+      void import("../cli/octo-issue-actions.ts")
+        .then(({ notifyRequesterClarification }) => notifyRequesterClarification(notice))
+        .catch(() => console.warn("需求方补资料通知待核对。"));
+    },
     notifyApprovedTest(issue, stageAt, rule) {
       void import("../cli/octo-issue-actions.ts")
         .then(({ octoIssueAction }) => octoIssueAction("notify", [issue, "test"], undefined, stageAt, rule))

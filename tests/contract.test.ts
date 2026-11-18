@@ -50,6 +50,22 @@ const job = (over: object = {}) => ({
   ...over,
 });
 
+test("a business clarification is accepted without an owner approval card", () => {
+  const message = readMessage('需要 PG 模板\n```agent-autoloop\n{"requesterClarification":"请上传 PG 模板。"}\n```');
+  const { result, problem } = resultFrom(message, {});
+  assert.equal(problem, undefined);
+  assert.equal(result.requesterClarification, "请上传 PG 模板。");
+  assert.equal(result.ask, undefined);
+});
+
+test("product clarification leaves API and JSON decisions to engineering review", () => {
+  const prompt = promptFor(job(), "/tmp/ctx.json");
+  assert.match(prompt, /产品只确认会改变用户可见行为或验收结果/);
+  assert.match(prompt, /JSON 结构、字段名、传 false 还是省略/);
+  assert.match(prompt, /研发方案和接口联调/);
+  assert.match(prompt, /已经确认的业务范围不要重复提问/);
+});
+
 test("the prompt says what to do and how to end, but not what anyone wrote", () => {
   const text = promptFor(job() as any, "/tmp/ctx.json");
   assert.match(text, /规则「意见」/);

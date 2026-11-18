@@ -2,12 +2,52 @@ import { existsSync, readFileSync } from "node:fs";
 import { isAbsolute, join } from "node:path";
 import { parseArgs } from "node:util";
 import { HOME } from "../host/home.ts";
+import type { Config } from "../host/config.ts";
 import { readConfig } from "../host/config.ts";
 import { cardReplyCommand, replyToCard } from "../plugins/octo/card-reply.ts";
 import { issueActionCommand, octoIssueAction } from "./octo-issue-actions.ts";
 import { handleGatewayIntake } from "../plugins/octo/intake-gateway.ts";
 import { DraftRequired, type ChatTurn, type Draft } from "../plugins/octo/intake.ts";
 import { collectOctoCommand } from "./collect-octo.ts";
+
+export function canCollectFromChat(config: Config, dir: string, turn: ChatTurn) {
+  const channel = config.channels?.octo;
+  return !!(
+    config.hub &&
+    config.owner &&
+    channel &&
+    channel.botConfig === join(dir, "config.json") &&
+    channel.approver === turn.sender &&
+    channel.channelId === turn.channel &&
+    channel.channelType === turn.channelType &&
+    [2, 5].includes(turn.channelType ?? 0)
+  );
+}
+
+async function collectFromChat(dir: string, turn: ChatTurn) {
+  if (!canCollectFromChat(readConfig(), dir, turn)) return "仅限指定审批人在审批群或子区触发采集。";
+  const issue = /^\/采集\s+([A-Z][A-Z0-9_-]{0,69}-\d{1,9})$/i.exec(turn.text.trim())?.[1]?.toUpperCase();
+  if (!issue) return "请提供一个 Issue 编号，例如 /采集 ADM-269。";
+  const dashboard = "http://127.0.0.1:3351";
+  try {
+    const response = await fetch(`${dashboard}/api/issues/collect`, {
+      method: "POST",
+      headers: { origin: dashboard, "content-type": "application/json" },
+      body: JSON.stringify({ issue, dryRun: false }),
+      redirect: "error",
+      signal: AbortSignal.timeout(125_000),
+    });
+    if (response.status === 409) return "采集暂未完成，请查看 Hub 看板上的采集记录。";
+    if (!response.ok) return "无法完成采集，请检查本机 Hub 看板和采集状态。";
+    const { message } = await response.json();
+    const { created, comments, pending } = JSON.parse(String(message).trim().split("\n").at(-1) ?? "");
+    if (Array.isArray(pending) && pending.length) return `${issue} 采集待核对，请查看 Hub 看板上的采集记录。`;
+    if (!Number.isSafeInteger(created) || !Number.isSafeInteger(comments)) throw new Error("Invalid collection result");
+    return `${issue} 采集完成，新增任务 ${created} 条，新增评论 ${comments} 条。`;
+  } catch {
+    return "未能确认采集结果，请先查看 Hub 看板。";
+  }
+}
 
 export async function octoCommand(args: string[]) {
   const [action, ...rest] = args;
@@ -48,6 +88,11 @@ export async function octoCommand(args: string[]) {
   )
     throw new Error("机器人命令缺少会话或发送者");
   try {
+    if (/^\/采集(?:\s|$)/.test(turn.text.trim())) {
+      if (new URL(apiUrl).origin !== local.apiOrigin) throw new Error("Octo 网关与配置不符");
+      console.log(JSON.stringify({ reply: await collectFromChat(dir, turn) }));
+      return;
+    }
     const issueAction = issueActionCommand.exec(turn.text.trim());
     if (issueAction) {
       if (new URL(apiUrl).origin !== local.apiOrigin) throw new Error("Octo 网关与配置不符");

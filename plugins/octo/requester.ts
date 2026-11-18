@@ -1,3 +1,4 @@
+import { createHash } from "node:crypto";
 import type { DatabaseSync, SQLInputValue } from "node:sqlite";
 import { issueProgress } from "../../kernel/issue-progress.ts";
 import { issueTitleLine, issueUrl } from "./intake.ts";
@@ -46,13 +47,15 @@ export function clarificationNotification(
   label: string,
   sender: string,
   title?: string,
+  url?: string,
 ) {
   const text = [
     `Issue ${label} · 待补充资料`,
     ...issueTitleLine(title),
-    "目前无法唯一确定项目和执行规则，暂未安排 Agent。",
-    "请在原 Issue 正文加一行「项目：规则别名」，并补充目标或异常现象、影响范围和期望结果。",
+    "目前无法确认项目归属，暂未安排 Agent。",
+    "请为原 Issue 设置对应的项目标签，或在正文加一行「项目：规则别名」。标签和正文都有填写时，请保持一致。",
     "补齐后，下一轮定时采集会重新核对。",
+    ...(issueUrl(url) ? [url] : []),
   ].join("\n");
   return { sender, text, send: (deliver: () => Promise<string>) => deliverOnce(db, issue, "clarification", deliver) };
 }
@@ -82,16 +85,72 @@ function tableExists(db: DatabaseSync, table: string) {
   return Boolean(db.prepare("SELECT 1 FROM sqlite_master WHERE type='table' AND name=?").get(table));
 }
 
-export function confirmedRequester(db: DatabaseSync, id: string, intakeChannel: string) {
+export function confirmedRequester(db: DatabaseSync, id: string) {
   if (!db.prepare("SELECT 1 FROM sqlite_master WHERE type='table' AND name='octo_intake'").get()) return;
   const matches = db
-    .prepare(
-      `SELECT sender, url, ${intakeFields(db, ["title"])} FROM octo_intake WHERE issue=? AND channel=? AND state='created'`,
-    )
-    .all(id, intakeChannel);
+    .prepare(`SELECT sender, url, ${intakeFields(db, ["title"])} FROM octo_intake WHERE issue=? AND state='created'`)
+    .all(id);
   const sender = matches[0]?.sender;
   if (matches.length !== 1 || typeof sender !== "string" || !sender) return;
   return { sender, url: issueUrl(matches[0].url), title: matches[0].title };
+}
+
+export function declaredRequesterName(description: string) {
+  const field =
+    /^[ \t]*(?:(?:[-*+]|\d+[.)])[ \t]+)?(?:(?:提需人|需求方)|\*\*(?:提需人|需求方)\*\*)[ \t]*[：:][ \t]*([^\r\n]*)/gm;
+  const names = [...description.matchAll(field)].map((match) => match[1].split(/[ \t]+通知渠道[：:]/, 1)[0].trim());
+  if (!names.length) return;
+  const unique = [...new Set(names)];
+  return { name: unique.length === 1 && unique[0].length <= 100 ? unique[0] : "" };
+}
+
+export function rememberDeclaredRequester(db: DatabaseSync, workspace: string, issue: string, sender: string | null) {
+  db.exec(`CREATE TABLE IF NOT EXISTS octo_declared_requester (
+    workspace TEXT NOT NULL, issue TEXT NOT NULL, sender TEXT, PRIMARY KEY (workspace, issue)
+  )`);
+  db.prepare("INSERT INTO octo_declared_requester VALUES (?,?,?) ON CONFLICT DO UPDATE SET sender=excluded.sender").run(
+    workspace,
+    issue,
+    sender,
+  );
+}
+
+function declaredSender(db: DatabaseSync, issue: string, workspace?: string) {
+  if (!tableExists(db, "octo_declared_requester")) return;
+  const matches = workspace
+    ? db.prepare("SELECT sender FROM octo_declared_requester WHERE workspace=? AND issue=?").all(workspace, issue)
+    : db.prepare("SELECT sender FROM octo_declared_requester WHERE issue=?").all(issue);
+  if (!matches.length) return;
+  if (matches.length !== 1 || typeof matches[0].sender !== "string") throw new Error("无法唯一核实正文中的提需人");
+  return matches[0].sender;
+}
+
+function observedSender(db: DatabaseSync, workspace: string, issue: string) {
+  if (!tableExists(db, "octo_observed_requester")) return;
+  return db.prepare("SELECT sender FROM octo_observed_requester WHERE workspace=? AND issue=?").get(workspace, issue)
+    ?.sender;
+}
+
+export function businessClarificationNotice(
+  db: DatabaseSync,
+  issue: { id: string; workspace: string; summary: string; link: string },
+  clarification: string,
+) {
+  const requester = confirmedRequester(db, issue.id);
+  const sender =
+    declaredSender(db, issue.id, issue.workspace) ?? requester?.sender ?? observedSender(db, issue.workspace, issue.id);
+  if (typeof sender !== "string" || !sender) throw new Error("找不到已核验的需求方");
+  const label = /^[A-Z][A-Z0-9_-]*-\d+(?=\s|$)/.exec(issue.summary)?.[0] ?? issue.id;
+  const url = issueUrl(issue.link);
+  const details = clarification.replace(/\s*\r?\n\s*/g, " ").trim();
+  const text = [
+    `Issue ${label} · 待补充资料`,
+    ...issueTitleLine(label === issue.id ? issue.summary : issue.summary.slice(label.length).trim()),
+    `请在原 Issue 评论补充：${details}`,
+    ...(url ? [url] : []),
+  ].join("\n");
+  const key = `business-clarification:${createHash("sha256").update(details).digest("hex")}`;
+  return { sender, text, send: (deliver: () => Promise<string>) => deliverOnce(db, issue.id, key, deliver) };
 }
 
 export function milestoneNotification(
@@ -109,36 +168,36 @@ export function milestoneNotification(
   stage: "test" | "release",
   route: NoticeRoute,
   testAddress?: string,
+  testNote?: string,
 ) {
-  const observed = tableExists(db, "octo_observed_requester")
-    ? db
-        .prepare("SELECT sender FROM octo_observed_requester WHERE workspace=? AND issue=?")
-        .get(issue.workspace, issue.id)
-    : undefined;
-  const requester = confirmedRequester(db, issue.id, route.intakeChannel);
-  const sender = requester?.sender ?? observed?.sender;
+  const requester = confirmedRequester(db, issue.id);
+  const sender =
+    declaredSender(db, issue.id, issue.workspace) ?? requester?.sender ?? observedSender(db, issue.workspace, issue.id);
   if (typeof sender !== "string" || !sender) throw new Error("找不到已核验的需求方");
+  const note = stage === "test" ? testNote?.trim().replace(/\s*\r?\n\s*/g, " ") : undefined;
+  const deliveryKey = issue.project
+    ? JSON.stringify([stage, issue.cycle, issue.version, issue.project])
+    : issue.version
+      ? JSON.stringify([stage, issue.cycle, issue.version])
+      : `${stage}:${issue.cycle}`;
+  const variant = note
+    ? createHash("sha256")
+        .update(JSON.stringify([testAddress, note]))
+        .digest("hex")
+    : undefined;
   const text = [
     `Issue ${issue.label} · ${issue.project ? `${issue.project} · ` : ""}${stage === "test" ? "可以开始测试" : "需求已上线"}`,
     ...issueTitleLine(issue.title || requester?.title),
     stage === "test" ? "请验证需求。如有问题，请在原 Issue 评论反馈。" : "需求已上线，请查看原 Issue 了解交付内容。",
     ...(stage === "test" && testAddress ? [`测试地址：${testAddress}`] : []),
+    ...(note ? [`测试说明：${note}`] : []),
     ...(issue.url ? [issue.url] : []),
   ].join("\n");
   return {
     sender,
     text,
     send: (deliver: () => Promise<string>) =>
-      deliverOnce(
-        db,
-        issue.id,
-        issue.project
-          ? JSON.stringify([stage, issue.cycle, issue.version, issue.project])
-          : issue.version
-            ? JSON.stringify([stage, issue.cycle, issue.version])
-            : `${stage}:${issue.cycle}`,
-        deliver,
-      ),
+      deliverOnce(db, issue.id, variant ? `${deliveryKey}:${variant}` : deliveryKey, deliver),
   };
 }
 
@@ -150,17 +209,16 @@ export function startNotification(
   link?: string,
   verifiedCreator?: string,
   title?: string,
+  workspace?: string,
 ) {
-  const requester =
-    confirmedRequester(db, id, route.intakeChannel) ??
-    (verifiedCreator ? { sender: verifiedCreator, url: undefined, title: undefined } : undefined);
-  if (!requester) return;
-  const { sender } = requester;
+  const requester = confirmedRequester(db, id);
+  const sender = declaredSender(db, id, workspace) ?? requester?.sender ?? verifiedCreator;
+  if (!sender) return;
   const label = identifier && /^[A-Za-z0-9_-]{1,80}$/.test(identifier) ? identifier : id;
-  const url = issueUrl(link) ?? requester.url;
+  const url = issueUrl(link) ?? requester?.url;
   const text = [
     `Issue ${label} · 已入队`,
-    ...issueTitleLine(title || requester.title),
+    ...issueTitleLine(title || requester?.title),
     "Hub 已接收 Issue。当前状态请以查进度结果为准。",
     ...(url ? [url] : []),
     `查进度命令：/查进度 ${label}`,
@@ -401,9 +459,10 @@ export function requesterIssues(
 export function notification(db: DatabaseSync, id: string, stage: Stage, route?: NoticeRoute) {
   if (!Object.hasOwn(stages, stage)) throw new Error("未知通知节点");
   if (route) {
-    const requester = confirmedRequester(db, id, route.intakeChannel);
-    if (!requester) throw new Error("找不到唯一的建单人");
-    const { sender, url, title } = requester;
+    const requester = confirmedRequester(db, id);
+    const sender = declaredSender(db, id) ?? requester?.sender;
+    if (!sender) throw new Error("找不到唯一的建单人");
+    const { url, title } = requester ?? {};
     const channel = route.requesterChannel;
     const text = [
       `Issue ${id}：${stages[stage]}。请查看原 Issue。`,

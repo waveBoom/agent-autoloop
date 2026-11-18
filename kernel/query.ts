@@ -123,6 +123,12 @@ export function jobOf(view: View, run: Row, env: Environment): Job {
       ]
     : [];
   const answers = rows(view, "cards", { ...thread, answer_event: eventIds });
+  const issue = view.get("config", `issue:${JSON.stringify([run.rule, run.lane])}`);
+  const testReview = answers.find((card) => card.choice === 0 && card.key.startsWith("test-review:"));
+  const testDelivery =
+    testReview && issue?.stage === "test_merging" && testReview.id === issue.reviewCard
+      ? JSON.parse(testReview.about)
+      : undefined;
   const approval =
     planApproval && eventIds.length === 1 ? answers.find((card) => card.plan_approval && card.choice === 0) : undefined;
   const approvedPlan =
@@ -208,6 +214,8 @@ export function jobOf(view: View, run: Row, env: Environment): Job {
     askFirst: rules.askFirst,
     context: {
       ...(approvedPlan && { approvedPlan }),
+      ...(testDelivery && { testDelivery }),
+      ...(testReview && !testDelivery && eventIds.length === 1 && { testDeliveryExpired: true as const }),
       ...(prepareWorktrees && { issueSubject: run.lane }),
       ...(approvedPlan && approval?.repositories && { approvedRepositories: approval.repositories }),
       ...(continuity && { continuity }),

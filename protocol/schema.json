@@ -267,6 +267,31 @@
             "pattern": "^[A-Za-z0-9][A-Za-z0-9._/-]{0,149}$"
           }
         },
+        "testRepositoriesPushed": {
+          "type": "array",
+          "minItems": 1,
+          "maxItems": 20,
+          "items": { "type": "string", "pattern": "^[a-z][a-z0-9_-]{0,99}$" }
+        },
+        "selfTestPassed": { "const": true },
+        "requesterClarification": { "type": "string", "minLength": 1, "maxLength": 1000 },
+        "testDelivery": {
+          "type": "array",
+          "minItems": 1,
+          "maxItems": 20,
+          "items": {
+            "type": "object",
+            "additionalProperties": false,
+            "required": ["alias", "branch", "commit"],
+            "properties": {
+              "alias": { "type": "string", "pattern": "^[a-z][a-z0-9_-]{0,99}$" },
+              "branch": { "type": "string", "pattern": "^[A-Za-z0-9][A-Za-z0-9._/-]{0,149}$" },
+              "commit": { "type": "string", "pattern": "^(?:[a-f0-9]{40}|[a-f0-9]{64})$" },
+              "taskBranch": { "type": "string", "pattern": "^[A-Za-z0-9][A-Za-z0-9._/-]{0,149}$" },
+              "testAddress": { "type": "string", "pattern": "^(?:POST )?https://[^\\s]{1,500}$" }
+            }
+          }
+        },
         "sessionBlocked": {
           "const": true
         },

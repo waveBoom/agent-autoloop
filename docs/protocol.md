@@ -251,6 +251,8 @@ POST /v1/runs/12/result    Authorization: Bearer <token>   Result
 
 - 结果可以重放：响应丢了，同一个 token 再交一次同样的内容，得到同样的确认；内容不同返回 409。
 - `failed` 会重派，所以它只带 `notice`，其余的不生效。
+- 代码自测通过时，Agent 可以在成功回执中填写 `selfTestPassed: true`。Worker 推送并核实需求分支后，提交 `testDelivery: [{alias, branch, commit, taskBranch, testAddress}]`，Hub 据此创建一张提测确认卡。交付轮次按审批固定的提交和分支推送，全部成功后提交 `testBranchesPushed` 和 `testRepositoriesPushed`。即使多个仓库的测试分支同名，Hub 也按仓库别名核对是否全部完成。旧回执的 `taskBranch` 和 `testAddress` 可省略，已发出的旧审批卡继续可用。
+- 事项缺少业务资料时，Worker 可在 `done` 回执中附 `requesterClarification`，填写最多 1000 字的补充要求。Hub 根据原始事件定位事项，通知适配器使用已核实的需求方和配置的通知通道。补充资料由原 Issue 评论接续。旧 Worker 回执依然可用，新 Worker 提交该字段前须先升级 Hub。
 - 需要本人恢复连接、登录或身份验证时，用 `done` 结束本轮并交 `ask`，不交 `failed`。`done` 表示本轮结束，未完成的事项由卡片继续跟进，不代表网页已经验收。同一阻塞已有 `open` 卡片时不重复提问，不用 `later` 定时重试；`waiting` 里同一阻塞已有的复查用 `cancel` 取消。保留已完成业务，`about` 写清恢复后只做哪些剩余步骤。
 - `usage` 由接单程序上报本次执行的用量，包含这次执行的回执重写；每一项都可以没有：`input`、`output`、`cached` 是 Token 数，`cost` 是美元。中台把同一轮各次执行的已报数值相加，重复提交不重复计费；没有上报的字段保持缺省，不当成零。`agent-autoloop status` 按完成时间汇总今天和最近 7 天已结束的轮次，没上报的轮数如实写出来。升级不重算旧回执，升级前已经被覆盖的累计值不会自动补回。
 - 有的 Agent 只给会话累计值（Codex 的 Token、Claude Code 的费用）。接单程序减去这次启动前的累计值再上报，所以这里总是本次的量；没有记录的续接不报这几项，详见[插件说明](plugins.md#agent-插件)。

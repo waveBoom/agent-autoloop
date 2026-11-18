@@ -174,6 +174,8 @@ const businessStages: Record<string, string> = {
   ...manualStatusLabels,
   deployed: "准备提测",
   test_approved: "准备提测",
+  test_merge_review: "待确认提测",
+  test_merging: "合并测试分支中",
 };
 function manualStatusHistory(current?: Row) {
   const history = current?.manualStatusHistory ?? [];
@@ -517,10 +519,69 @@ function applyReceipt(draft: Draft, run: Row, result: Result) {
   const summary = result.summary ?? "";
   const rejected: Rejected[] = [];
   const verifiedBranches = result.outcome === "done" && result.testBranchesPushed;
-  if (verifiedBranches && jobOf(draft.view, run, draft.env).context.approvedPlan) {
+  const context = verifiedBranches || result.testDelivery ? jobOf(draft.view, run, draft.env).context : undefined;
+  const issue = draft.view.get("config", issueKey(run.rule, run.lane));
+  if (
+    verifiedBranches &&
+    context?.testDelivery &&
+    (!context.testDelivery.some(({ taskBranch }) => taskBranch) ||
+      context.testDelivery
+        .map(({ alias }) => alias)
+        .sort()
+        .join("\n") === [...(result.testRepositoriesPushed ?? [])].sort().join("\n")) &&
+    [...new Set(context.testDelivery.map(({ branch }) => branch))].sort().join("\n") ===
+      [...new Set(verifiedBranches)].sort().join("\n")
+  ) {
+    businessStage(draft, run.rule, run.lane, "test_approved", {
+      deployment: issue?.deployment,
+      evidence: summary,
+      stageLabel: `测试分支已推送: ${[...new Set(verifiedBranches)].sort().join("、")}`,
+    });
+  } else if (verifiedBranches && context?.approvedPlan) {
     businessStage(draft, run.rule, run.lane, "test_branch_pushed", {
       stageLabel: `测试分支已推送: ${[...new Set(verifiedBranches)].sort().join("、")}`,
     });
+  }
+  if (
+    result.testDelivery &&
+    context?.approvedPlan &&
+    run.lane?.startsWith("loop:") &&
+    !issue?.closed &&
+    !rows(draft.view, "runs", { rule: run.rule, lane: run.lane, state: "queued" }).length &&
+    result.testDelivery.every(({ alias }) => context.approvedRepositories?.includes(alias))
+  ) {
+    const source = sourceOf(draft.view, id);
+    const origin = rows(draft.view, "events", { subject: run.lane, source }).find((event) =>
+      event.type.endsWith(".created"),
+    );
+    const deployment = { version: `run-${id}`, environment: "测试分支" };
+    const review = createCard(draft, {
+      key: `test-review:${issueKey(run.rule, run.lane)}:${deployment.version}`,
+      once: true,
+      kind: "ask",
+      title: `${origin?.summary?.split(" ", 1)[0] ?? run.rule} · 确认提测`,
+      text: [
+        "需求分支已推送，自测通过。确认后推送所有列出的测试分支，全部成功后通知需求方。",
+        ...result.testDelivery.map(({ alias, branch, commit, taskBranch, testAddress }) =>
+          [
+            `仓库：${alias}`,
+            `任务分支：${taskBranch ?? "未记录"} · ${commit.slice(0, 12)}`,
+            `测试分支：${branch}`,
+            `测试地址：${testAddress ?? "未配置"}`,
+          ].join("\n"),
+        ),
+      ].join("\n\n"),
+      about: JSON.stringify(result.testDelivery),
+      options: ["确认提测", "退回修改"],
+      ...threadOf(run),
+      source,
+      run: id,
+      agent: run.agent,
+      session: draft.view.get("runs", id)?.session,
+      source_title: origin?.summary,
+      source_link: origin?.link,
+    });
+    businessStage(draft, run.rule, run.lane, "test_merge_review", { deployment, reviewCard: review.card });
   }
   put(draft, "runs", id, { state: result.outcome, finished_at: draft.at, summary, error: null, cancel_at: null });
   closeOpen(draft, (key) => key === `run:${id}:failing`, "后来跑成了");
@@ -535,7 +596,7 @@ function applyReceipt(draft: Draft, run: Row, result: Result) {
   for (const item of result.resolve ?? []) {
     const card = openInScope(draft.view, run).find((card) => card.id === item.card);
     if (!card) rejected.push({ card: item.card, reason: "不在本轮核对范围" });
-    else if (sessionContinuation && (card.plan_approval || card.key.startsWith("test-review:")))
+    else if (card.key.startsWith("test-review:") || (sessionContinuation && card.plan_approval))
       rejected.push({ card: item.card, reason: "审批卡仍需负责人处理" });
     else closeCard(draft, card, item.reason.trim(), `第 ${id} 轮`);
   }
@@ -588,6 +649,8 @@ function finish(draft: Draft, id: number, token: string, given: unknown) {
   }
   const run = heldRun(draft, id, token, ["claimed", "unknown"]);
   const result = parseResult(given);
+  const before = result.testBranchesPushed && draft.view.get("config", issueKey(run.rule, run.lane));
+  const review = before?.stage === "test_merging" && draft.view.get("cards", before.reviewCard);
   const session = result.session ?? run.session;
   const usage = result.usage
     ? JSON.stringify(addUsage(run.usage ? JSON.parse(run.usage) : undefined, result.usage))
@@ -613,8 +676,41 @@ function finish(draft: Draft, id: number, token: string, given: unknown) {
       cancel_at: null,
     });
   } else rejected = applyReceipt(draft, run, result);
+  const current = draft.view.get("config", issueKey(run.rule, run.lane));
+  const notifyIssue =
+    review && current?.stage === "test_approved" && current.stageAt === draft.at
+      ? /^[A-Z][A-Z0-9_-]*-\d+(?=\s|$)/.exec(review.source_title ?? "")?.[0]
+      : undefined;
+  const runRule = result.requesterClarification
+    ? configuration(draft.view, run.rules_version).rules.find((rule) => rule.name === run.rule)
+    : undefined;
+  const source = runRule && eventRule(runRule) ? runRule.when.source : undefined;
+  const origin =
+    result.requesterClarification && run.lane?.startsWith("loop:") && source && !current?.closed
+      ? rows(draft.view, "events", { source, subject: run.lane }).find(
+          (event) => event.type.endsWith(".created") && JSON.parse(event.routed).includes(run.rule),
+        )
+      : undefined;
+  const clarification =
+    origin && result.requesterClarification
+      ? {
+          source,
+          subject: run.lane,
+          summary: origin.summary,
+          link: origin.link,
+          text: result.requesterClarification.trim(),
+        }
+      : undefined;
+  if (result.requesterClarification) {
+    if (clarification) put(draft, "runs", id, { requester_clarification: clarification.text });
+    else rejected.push({ what: "requesterClarification", reason: "本轮没有可核实的原 Issue" });
+  }
   put(draft, "runs", id, { last_answer: JSON.stringify(rejected) });
-  return { rejected };
+  return {
+    rejected,
+    ...(clarification && { clarification }),
+    ...(notifyIssue && { notifyIssue, notifyStageAt: current?.stageAt, notifyRule: run.rule }),
+  };
 }
 
 function answer(draft: Draft, id: number, given: Row) {
@@ -661,8 +757,9 @@ function answer(draft: Draft, id: number, given: Row) {
     )
       throw new AuthError("请由已授权的负责人处理提测确认");
     const current = draft.view.get("config", issueKey(card.rule, subject));
-    if (current?.stage !== "deployed" || current.reviewCard !== id) throw new Conflict("该提测卡已过期");
-    if (given.choice === 0) {
+    if (!["deployed", "test_merge_review"].includes(current?.stage) || current?.reviewCard !== id)
+      throw new Conflict("该提测卡已过期");
+    if (given.choice === 0 && current.stage === "deployed") {
       closeCard(draft, card, "已确认通知需求方", given.by, text);
       put(draft, "cards", id, { choice: 0, decided_at: draft.at });
       businessStage(draft, card.rule, subject, "test_approved", {
@@ -676,8 +773,16 @@ function answer(draft: Draft, id: number, given: Row) {
         ...(notifyIssue && { notifyIssue, notifyStageAt: draft.at, notifyRule: card.rule }),
       };
     }
-    if (given.choice !== 1 || !text || !rule) throw new InputError("退回时请填写修改意见");
-    businessStage(draft, card.rule, subject, "accepted", { evidence: text });
+    if (given.choice === 0) {
+      if (!rule) throw new Conflict("提测规则已停用");
+      businessStage(draft, card.rule, subject, "test_merging", {
+        deployment: current.deployment,
+        reviewCard: id,
+      });
+    } else {
+      if (given.choice !== 1 || !text || !rule) throw new InputError("退回时请填写修改意见");
+      businessStage(draft, card.rule, subject, "accepted", { evidence: text });
+    }
   }
   if (card.plan_approval && given.choice === 0) {
     const version = draft.view.get("config", "rules")!.version;
@@ -999,6 +1104,7 @@ const HANDLERS: Record<string, (draft: Draft, ...args: any[]) => unknown> = {
         !run.link.endsWith(`/${run.session}`)
       )
         throw new InputError("请选择有桌面会话链接的轮次");
+      businessStage(draft, rule, subject, "coding");
       put(draft, "config", key, {
         rule,
         subject,
@@ -1110,7 +1216,11 @@ const HANDLERS: Record<string, (draft: Draft, ...args: any[]) => unknown> = {
         businessStage(draft, rule, subject, stage, { evidence: receipt, deployment: current?.deployment });
       } else {
         if (!valid(reason, 1000)) throw new InputError("请填写核验记录");
-        if (["deployed", "test_approved", "testing", "released"].includes(current?.stage))
+        if (
+          ["deployed", "test_merge_review", "test_merging", "test_approved", "testing", "released"].includes(
+            current?.stage,
+          )
+        )
           throw new Conflict("该事项已进入提测或上线阶段");
         if (deliveryCard !== undefined) {
           const card = draft.view.get("cards", deliveryCard);
@@ -1154,7 +1264,6 @@ const HANDLERS: Record<string, (draft: Draft, ...args: any[]) => unknown> = {
         put(draft, "config", key, { rule, subject, stage: "testing", stageAt: draft.at });
     } else if (action === "close") {
       if (current?.localDebug) throw new Conflict("请先交回本地调试的需求分支");
-      if (current?.appHandoff) throw new Conflict("请先交回 App 接手任务");
       if (typeof reason !== "string" || !reason.trim() || reason.length > 500)
         throw new InputError("请填写 500 字以内的结案原因");
       if (runs.some((run) => ["queued", "claimed", "unknown"].includes(run.state)))
@@ -1169,6 +1278,7 @@ const HANDLERS: Record<string, (draft: Draft, ...args: any[]) => unknown> = {
         closed: true,
         reason: reason.trim(),
         closedAt: draft.at,
+        ...(current?.appHandoff && { appHandoff: null }),
         stage: null,
         manualStatus: null,
         ...(current?.manualStatus && { manualStatusHistory: manualStatusHistory(current) }),

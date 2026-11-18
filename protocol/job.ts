@@ -1,4 +1,5 @@
 import type { Rule, Worktree } from "../kernel/rules.ts";
+import type { TestDeliveryTarget } from "./validate.ts";
 
 export const requiresOriginalSession = (type: string) => type === "app.returned" || type === "session.retry";
 export type Job = {
@@ -26,6 +27,8 @@ export type Job = {
   context: {
     approvedPlan?: string;
     approvedRepositories?: string[];
+    testDelivery?: TestDeliveryTarget[];
+    testDeliveryExpired?: true;
     issueSubject?: string;
     previousSessions?: string[];
     continuity?: {

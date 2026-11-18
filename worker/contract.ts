@@ -9,7 +9,7 @@ import { parseResult, type Result } from "../protocol/validate.ts";
 
 const FAILED = ["没跑成", "FAILED"];
 const NOTHING = ["没事可做", "NOTHING"];
-const RECEIPT_FIELDS = ["ask", "notice", "resolve", "later", "events"];
+const RECEIPT_FIELDS = ["ask", "notice", "resolve", "later", "events", "selfTestPassed", "requesterClarification"];
 const BLOCK = /```agent-autoloop[ \t]*\r?\n([\s\S]*?)```/g;
 const unique = <T>(items: T[]) => [...new Set(items)];
 
@@ -43,9 +43,7 @@ export function promptFor(job: Job, contextFile: string, octoProfile?: string) {
         ]
       : []),
     `涉及合入或推送测试分支时，先读取工作流 cwd 下的 ${rule.cwd.replace(/\/$/, "")}/test-delivery.json；即使已经进入代码仓库或任务 worktree，配置入口仍在该工作流目录。`,
-    "按 repositories 中的仓库别名读取 testBranch，按获批范围执行合并、推送并核验远端提交。" +
-      "文件缺失、无法读取或格式错误，仓库未列入，或 testBranch 未明确配置时，通过 ask 向本人确认目标测试分支后结束本轮。" +
-      "禁止猜测 test、develop 或其他测试分支，也不要按分支列表自行选择。测试地址使用该文件的 testUrl、仓库 testUrl 或 testRequest。",
+    "按 repositories 中的仓库别名读取 testBranch。发现需要提测但配置缺失时，在方案阶段通过 ask 向本人确认。禁止猜测 test、develop 或其他测试分支。",
     "",
     `这一轮的资料在 ${contextFile}：events 是事件的详情，answers 是人对你之前的问题的回答，` +
       "timers 是这一轮到期的复查，waiting 是这件事还没到期的复查，open 是同一组还没收尾的卡片，" +
@@ -65,7 +63,11 @@ export function promptFor(job: Job, contextFile: string, octoProfile?: string) {
     ...(context.timers.length ? ["这一轮有到期的复查（timers）：读它的 about，到原处核实。"] : []),
     ...(rule.planApproval
       ? context.approvedPlan
-        ? ["本轮已收到本人确认。只按资料文件中 approvedPlan 的方案和范围执行，扩大范围前重新提交方案。"]
+        ? [
+            "本轮已收到本人确认。只按资料文件中 approvedPlan 的方案和范围执行，扩大范围前重新提交方案。",
+            "编码结束并完成自测后，提交已自测的需求分支改动，在回执填写 selfTestPassed: true。Worker 会推送需求分支并创建提测审批卡，确认后由 Worker 合并和推送配置的测试分支。",
+            "提测交付以 Git 推送成功为准。不要自行合并或推送测试分支，不要打开浏览器验证部署结果，也不要为部署结果或浏览器入口发确认卡。",
+          ]
         : [
             "本轮只读。先按项目规范判断是编码开发还是问题排查。禁止修改代码、创建分支或 worktree，以及使用工具产生其他写入。",
             "先读事件正文与补充资料，再按项目规则只读检查配置仓库的主分支基线和相关代码。问题排查先核实证据；只有确需改代码时才提交开发方案。",
@@ -100,7 +102,9 @@ export function promptFor(job: Job, contextFile: string, octoProfile?: string) {
         ]
       : []),
     "- 代码远端只在本轮确需核对实时状态时查询。当前沙箱若无法解析远端域名，继续核对本地基线和已登记的工作区，区分已验证内容和远端未验证项。",
-    "- 业务需求澄清由需求方在原 Issue 补充；执行环境恢复、权限和审批由负责人处理。两类事项分开记录，不用同一张负责人提问卡请对方代补业务材料。",
+    "- Octo Issue 缺业务资料时，在成功回执中填写 requesterClarification，写清需求方须在原 Issue 评论补齐的具体资料，然后结束本轮。由 Hub 通知需求方，等待评论采集后续办。不要用 ask、notice 或 later 处理这项澄清，也不要自行发消息或写评论。执行环境、开发方案及提测审批仍由负责人处理。",
+    "- 产品只确认会改变用户可见行为或验收结果的业务问题，例如功能覆盖哪些页面、用户何时能看到选项、勾选后的预期结果。先核对原 Issue 和最新评论，已经确认的业务范围不要重复提问。澄清通知只写还会阻塞方案的业务问题。",
+    "- JSON 结构、字段名、传 false 还是省略、历史数据兼容、接口联调及服务归属，先查代码和现有契约，放到研发方案和接口联调中处理。若某个技术选择会改变产品行为，只问产品希望看到什么结果。属于其他规则或已明确排除的改造，不作为本规则的产品待确认项。",
     "- 结果通知单列一行“下一步：”。要人操作时写明谁做、在哪做、补什么；无需操作时直接写明。不要把本轮执行范围之外的检查写成用户待办。",
     "- 等自己的改动检查、合并或发布不算没跑成；等不到结果就用 later 约好下次核实。",
     "",
@@ -112,8 +116,9 @@ export function promptFor(job: Job, contextFile: string, octoProfile?: string) {
     "需要中台做事时，在最后一条消息的末尾附一个回执：" +
       "一个标记为 agent-autoloop 的代码块，里面是 JSON，用不到的字段不写；什么都不需要就不附。",
     "```agent-autoloop",
-    `{"ask":[{"title":"一句话说要决定什么","text":"三行以内","options":["选项一","选项二"],"recommend":0,\
+    `{${context.approvedPlan ? '"selfTestPassed":true,\n ' : ""}"ask":[{"title":"一句话说要决定什么","text":"三行以内","options":["选项一","选项二"],"recommend":0,\
 "about":"留给接着干的自己：背景，每个选项具体怎么做","key":"这件事的固定名字"}],
+ "requesterClarification":"缺业务资料时，说明请需求方补什么",
  "notice":[{"title":"一句话","text":"非他亲自做不可的事：要他做什么"}],
  "resolve":[{"card":12,"reason":"在哪核实了已解决或本人已决定"}],
  "later":[{"key":"这次复查的固定名字","at":"带时区的时间，比如 2026-11-05T09:00:00+08:00",\

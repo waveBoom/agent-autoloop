@@ -27,7 +27,7 @@ import { addUsage, type Notice, type Result } from "../protocol/validate.ts";
 import { adapterFor, type Adapter, type Reading, type Turn, type Usage } from "./agents.ts";
 import { promptFor, readMessage, repairPrompt, resultFrom } from "./contract.ts";
 import { forgetOldUsage, loadUsage, saveUsage, usageDelta } from "./usage.ts";
-import { checkWorktrees, pushedTestBranches } from "./worktrees.ts";
+import { checkWorktrees, mergeTestCandidate, publishTestCandidate } from "./worktrees.ts";
 import { prepareIssueWorktrees } from "./prepare-worktrees.ts";
 
 const RUNS = path.join(HOME, "worker", "runs");
@@ -310,17 +310,48 @@ export function createWorker({
   }
 
   function endWith(entry: Entry, result: Result) {
-    if (result.outcome === "done" && entry.job.context.approvedPlan) {
+    if (
+      result.selfTestPassed &&
+      entry.job.context.approvedPlan &&
+      entry.job.agent.access !== "read" &&
+      !result.ask?.length
+    ) {
       try {
-        const branches = pushedTestBranches(entry.job.rule);
-        if (branches.length && branches.length <= 20 && branches.every((branch) => branch.length <= 150))
-          result.testBranchesPushed = branches;
-      } catch {
-        log(`run ${entry.run}: 未能核实远端测试分支，保留原业务阶段`);
+        const targets = publishTestCandidate(entry.job);
+        if (targets.length) result.testDelivery = targets;
+      } catch (error) {
+        result = {
+          outcome: "failed",
+          session: result.session,
+          error: String((error as Error).message)
+            .split("\n")[0]
+            .slice(0, 500),
+        };
       }
     }
     entry.result = result;
     save(entry);
+  }
+
+  function deliverTest(entry: Entry) {
+    try {
+      const worktrees = prepareIssueWorktrees(entry.job, path.join(HOME, "worker", "worktrees"), now());
+      if (worktrees) entry.job.rule.worktrees = worktrees;
+      const branches = mergeTestCandidate(entry.job);
+      endWith(entry, {
+        outcome: "done",
+        summary: `测试分支已推送：${branches.join("、")}`.slice(0, 500),
+        testBranchesPushed: branches,
+        testRepositoriesPushed: entry.job.context.testDelivery?.map(({ alias }) => alias),
+      });
+    } catch (error) {
+      endWith(entry, {
+        outcome: "failed",
+        error: String((error as Error).message)
+          .split("\n")[0]
+          .slice(0, 500),
+      });
+    }
   }
 
   async function start(job: Job) {
@@ -341,6 +372,8 @@ export function createWorker({
     };
     // Kept before anything slow: a worker stopped from here on still has the job.
     save(entry);
+    if (job.context.testDelivery) return deliverTest(entry);
+    if (job.context.testDeliveryExpired) return endWith(entry, { outcome: "nothing", summary: "提测审批已过期" });
     if (job.context.events.some(({ type }) => requiresOriginalSession(type)) && !job.session)
       return endWith(entry, { outcome: "failed", sessionBlocked: true, error: "找不到需要续接的原会话" });
     try {
@@ -467,6 +500,8 @@ export function createWorker({
   /** Looks at a run in hand: still going, to be stopped, or ended. */
   async function check(entry: Entry) {
     if (entry.result) return;
+    if (entry.job.context.testDelivery) return deliverTest(entry);
+    if (entry.job.context.testDeliveryExpired) return endWith(entry, { outcome: "nothing", summary: "提测审批已过期" });
     let adapter: Adapter;
     try {
       adapter = await adapterFor(entry.job.agent.use);

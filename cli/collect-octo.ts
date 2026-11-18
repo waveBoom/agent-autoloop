@@ -7,12 +7,14 @@ import { setTimeout as delay } from "node:timers/promises";
 import { parseArgs, parseEnv, promisify } from "node:util";
 import { eventRule, typeMatches, type Rules } from "../kernel/rules.ts";
 import { hubClient } from "../protocol/client.ts";
-import { issueRouteCandidates, routeCandidates } from "../protocol/route.ts";
+import { declaredIssueRoutes, routeCandidates } from "../protocol/route.ts";
 import { parseRules } from "../protocol/rules.ts";
 import { parseEvent, type EventInput } from "../protocol/validate.ts";
 import {
   clarificationNotification,
   confirmedRequester,
+  declaredRequesterName,
+  rememberDeclaredRequester,
   rememberObservedRequester,
   startNotification,
 } from "../plugins/octo/requester.ts";
@@ -41,6 +43,7 @@ export type OctoTask = {
   identifier?: string;
   url?: string;
   creatorUid?: string;
+  labels?: string[];
 };
 type Comment = { comment_id: string; content: string; created_at: string };
 type Input = {
@@ -50,6 +53,7 @@ type Input = {
   routes: Record<string, string>;
   now: number;
   comments(task: string): Promise<Comment[]>;
+  readLabels?(task: string): Promise<string[]>;
   save(state: OctoState): void;
   emit(route: Route, event: EventInput): Promise<void>;
   sourceReady?(source: string): boolean;
@@ -149,7 +153,7 @@ export async function collectOcto(prior: OctoState | undefined, input: Input) {
       ? saved.map(({ route }) => route!.rule)
       : requested !== undefined
         ? requestedRules
-        : issueRouteCandidates(rules, task.title, task.description);
+        : declaredIssueRoutes(rules, task.description, task.labels ?? (await input.readLabels?.(id)) ?? [], task.title);
     if (explicit && requestedRules.length !== 1) throw new Error("指定规则不存在或匹配到多条规则");
     if (!candidates.length || (requested !== undefined && !saved && candidates.length !== 1)) {
       pending.push({ task: id, candidates, reason: "需要确认规则归属" });
@@ -226,6 +230,9 @@ export async function collectOcto(prior: OctoState | undefined, input: Input) {
       tracked.branches && !progress.legacyEventIds
         ? `${subject}:rule:${createHash("sha256").update(rule).digest("hex").slice(0, 24)}`
         : subject;
+    const commentDestinations = input.selectedIssue
+      ? destinations.filter(({ progress }) => !explicit && progress.created)
+      : destinations;
     for (const { route, types, progress } of destinations) {
       input.onRoute?.(route);
       if (progress.created) continue;
@@ -247,11 +254,11 @@ export async function collectOcto(prior: OctoState | undefined, input: Input) {
     } catch {
       noticeFailures.push(id);
     }
-    if (input.selectedIssue) continue;
+    if (!commentDestinations.length) continue;
     const replies = (await input.comments(id))
       .filter((comment) => Date.parse(comment.created_at) >= state.baselineAt)
       .sort((a, b) => Date.parse(a.created_at) - Date.parse(b.created_at) || a.comment_id.localeCompare(b.comment_id));
-    for (const { route, types, progress } of destinations) {
+    for (const { route, types, progress } of commentDestinations) {
       const seen = new Set(progress.comments);
       for (const comment of replies) {
         if (seen.has(comment.comment_id)) continue;
@@ -282,6 +289,10 @@ export async function collectOcto(prior: OctoState | undefined, input: Input) {
 }
 
 type Row = Record<string, unknown>;
+const labelNames = (labels: unknown[]) =>
+  labels.flatMap((label) =>
+    label && typeof label === "object" && "name" in label && typeof label.name === "string" ? [label.name] : [],
+  );
 type Page = { data: Row[]; _pagination?: { page: number; page_size: number; total: number } };
 type Read = (path: string, params: Row, workspaceId?: string) => Promise<Page>;
 
@@ -384,7 +395,7 @@ function requesterNotifier(dir: string, workspaceId: string, stateFile: string, 
     if ((detail?.task_id ?? detail?.id) === task.task_id && detail.workspace_id === workspaceId)
       return creatorUid(detail);
   }
-  async function started(task: OctoTask) {
+  function openIntake() {
     if (!existsSync(intakeFile)) {
       mkdirSync(join(dir, "data"), { recursive: true, mode: 0o700 });
       try {
@@ -393,12 +404,36 @@ function requesterNotifier(dir: string, workspaceId: string, stateFile: string, 
         if ((error as NodeJS.ErrnoException).code !== "EEXIST") throw error;
       }
     }
-    using db = new DatabaseSync(intakeFile);
+    const db = new DatabaseSync(intakeFile);
     db.exec("PRAGMA busy_timeout=3000; PRAGMA synchronous=FULL");
-    const existing = startNotification(db, task.task_id, route, task.identifier, task.url, undefined, task.title);
+    return db;
+  }
+  async function resolveDeclared(db: DatabaseSync, task: OctoTask) {
+    const requester = declaredRequesterName(task.description);
+    if (!requester) return;
+    const member = requester.name ? await transport.resolveMember(requester.name) : undefined;
+    const sender = member && (await transport.allowed(member.uid)) ? member.uid : null;
+    rememberDeclaredRequester(db, workspaceId, task.task_id, sender);
+    if (!sender) throw new Error("无法唯一核实正文中的提需人");
+    return sender;
+  }
+  async function started(task: OctoTask) {
+    using db = openIntake();
+    await resolveDeclared(db, task);
+    const existing = startNotification(
+      db,
+      task.task_id,
+      route,
+      task.identifier,
+      task.url,
+      undefined,
+      task.title,
+      workspaceId,
+    );
     const creator = existing ? undefined : await lookupCreator(task);
     const notice =
-      existing ?? startNotification(db, task.task_id, route, task.identifier, task.url, creator, task.title);
+      existing ??
+      startNotification(db, task.task_id, route, task.identifier, task.url, creator, task.title, workspaceId);
     if (!notice) throw new Error("无法核实需求方");
     if (!notice.pending()) return;
     if (!(await transport.allowed(notice.sender))) throw new Error("需求方不在工作区或通知群");
@@ -413,11 +448,9 @@ function requesterNotifier(dir: string, workspaceId: string, stateFile: string, 
     await notice.send(transport.send);
   }
   async function clarification(task: OctoTask) {
-    let sender = task.creatorUid;
-    if (existsSync(intakeFile)) {
-      using intake = new DatabaseSync(intakeFile, { readOnly: true });
-      sender = confirmedRequester(intake, task.task_id, route.intakeChannel)?.sender ?? sender;
-    }
+    using intake = openIntake();
+    let sender =
+      (await resolveDeclared(intake, task)) ?? confirmedRequester(intake, task.task_id)?.sender ?? task.creatorUid;
     const file = `${stateFile}.clarification.sqlite`;
     try {
       writeFileSync(file, "", { mode: 0o600, flag: "wx" });
@@ -438,7 +471,7 @@ function requesterNotifier(dir: string, workspaceId: string, stateFile: string, 
     if (!sender) throw new Error("找不到可核实的需求方");
     if (!(await transport.allowed(sender))) throw new Error("需求方不在工作区或通知群");
     const label = task.identifier && /^[A-Za-z0-9_-]{1,80}$/.test(task.identifier) ? task.identifier : task.task_id;
-    const notice = clarificationNotification(db, task.task_id, label, sender, task.title);
+    const notice = clarificationNotification(db, task.task_id, label, sender, task.title, task.url);
     await notice.send(() => transport.send(route.requesterChannel, notice.text, notice.sender));
   }
   return { started, clarification };
@@ -636,6 +669,7 @@ export async function collectOctoCommand(args = process.argv.slice(2)) {
           created_at: row.created_at,
           identifier: typeof row.identifier === "string" ? row.identifier : undefined,
           creatorUid: creatorUid(row),
+          labels: Array.isArray(row.labels) ? labelNames(row.labels) : undefined,
           url:
             issueUrl(row.url) ??
             issueUrl(row.web_url) ??
@@ -650,6 +684,7 @@ export async function collectOctoCommand(args = process.argv.slice(2)) {
         routes: config.routes ?? {},
         now,
         comments: readComments,
+        readLabels: async (id) => labelNames(await listOcto(read, `/fleet/api/v1/tasks/${id}/labels`, {}, workspaceId)),
         sourceReady: (source) => Boolean(values["dry-run"] || sourceKey(source)),
         notifyStarted: notifier?.started,
         notifyClarification: notifier?.clarification,

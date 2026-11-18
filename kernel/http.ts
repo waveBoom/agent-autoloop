@@ -18,6 +18,13 @@ export type Services = {
   stream(after: number, signal: AbortSignal, key: string): ReadableStream;
   adapt(source: string, headers: Headers, body: string): Promise<unknown[]>;
   notifyApprovedTest?(issue: string, stageAt: string, rule: string): void;
+  notifyRequesterClarification?(notice: {
+    source: string;
+    subject: string;
+    summary: string;
+    link: string;
+    text: string;
+  }): void;
 };
 
 const MAX_BODY = 1024 * 1024;
@@ -282,7 +289,18 @@ async function route(call: Call): Promise<Response> {
     act(call, "started", runId, token, await readJson(request));
     return json({ ok: true });
   }
-  if (method === "POST" && action === "result") return json(act(call, "finish", runId, token, await readJson(request)));
+  if (method === "POST" && action === "result") {
+    const { notifyIssue, notifyStageAt, notifyRule, clarification, ...result } = act(
+      call,
+      "finish",
+      runId,
+      token,
+      await readJson(request),
+    );
+    if (notifyIssue) services.notifyApprovedTest?.(notifyIssue, notifyStageAt, notifyRule);
+    if (clarification) services.notifyRequesterClarification?.(clarification);
+    return json(result);
+  }
   if (method === "GET" && path === "/v1/cards/next") return nextCard(call);
   const card = /^\/v1\/cards\/([1-9][0-9]*)\/(delivered|failed|answer|resolve)$/.exec(path);
   if (method === "POST" && card) return cardAction(call, Number(card[1]), card[2]);

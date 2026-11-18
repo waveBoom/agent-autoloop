@@ -6,11 +6,36 @@ import { HOME, RULES_FILE } from "../host/home.ts";
 import { hubClient } from "../protocol/client.ts";
 import { parseRules } from "../protocol/rules.ts";
 import { issueUrl, type ChatTurn } from "../plugins/octo/intake.ts";
-import { milestoneNotification } from "../plugins/octo/requester.ts";
+import { businessClarificationNotice, milestoneNotification } from "../plugins/octo/requester.ts";
 import { readRequesterRoute, requesterDelivery } from "../plugins/octo/requester-delivery.ts";
 import { configuredTestAddress } from "../plugins/octo/test-delivery-profile.ts";
 
 export const issueActionCommand = /^\/(通知|完成)(?:\s|$)/;
+
+export async function notifyRequesterClarification(input: {
+  source: string;
+  subject: string;
+  summary: string;
+  link: string;
+  text: string;
+}) {
+  if (input.source !== "octo-issue") return;
+  const botConfig = readConfig().channels?.octo?.botConfig;
+  if (typeof botConfig !== "string") throw new Error("缺少需求通知配置");
+  const dir = dirname(botConfig);
+  const route = readRequesterRoute(dir);
+  const prefix = `loop:${route.local.workspaceId}:`;
+  const id = input.subject.slice(prefix.length);
+  if (!input.subject.startsWith(prefix) || !/^[a-f0-9]{8}(?:-[a-f0-9]{4}){3}-[a-f0-9]{12}$/i.test(id))
+    throw new Error("需求通知与原 Issue 工作区不符");
+  using db = new DatabaseSync(join(dir, "data", "intake.sqlite"));
+  db.exec("PRAGMA busy_timeout=3000");
+  const issue = { id, workspace: route.local.workspaceId, summary: input.summary, link: input.link };
+  const notice = businessClarificationNotice(db, issue, input.text);
+  const transport = requesterDelivery(dir, route);
+  if (!(await transport.allowed(notice.sender))) throw new Error("需求方已不在目标工作区或通知群");
+  return notice.send(() => transport.send(route.requesterChannel, notice.text, notice.sender));
+}
 
 export async function octoIssueAction(
   action: "notify" | "complete",
@@ -37,8 +62,10 @@ export async function octoIssueAction(
   const label = raw?.toUpperCase();
   const stage =
     value === "test" || value === "提测" ? "test" : value === "release" || value === "需求上线" ? "release" : undefined;
-  const manualTest = action === "notify" && stage === "test" && rest.length === 1;
+  const manualTest = action === "notify" && stage === "test" && [1, 2].includes(rest.length);
   const suppliedAddress = manualTest ? rest[0] : "";
+  const testNote = manualTest ? rest[1]?.trim() : undefined;
+  if (testNote && testNote.length > 500) throw new Error("测试说明最多 500 字");
   const postRequest = suppliedAddress.startsWith("POST ");
   const manualUrl =
     suppliedAddress.length <= 500 ? issueUrl(postRequest ? suppliedAddress.slice(5) : suppliedAddress) : undefined;
@@ -106,8 +133,9 @@ export async function octoIssueAction(
     !manualTest &&
     !(current.stage === "test_approved" || (current.stage === "testing" && current.deployment))
   )
-    throw new Error("请先记录测试环境部署成功，并确认提测卡");
-  if (stage === "release" && current.stage === "deployed") throw new Error("请先处理当前提测确认卡");
+    throw new Error("请先确认提测，并等待测试分支推送成功");
+  if (stage === "release" && ["deployed", "test_merge_review", "test_merging"].includes(current.stage))
+    throw new Error("请先完成当前提测流程");
   const cycle = Number(
     hub
       .prepare(
@@ -143,6 +171,7 @@ export async function octoIssueAction(
     stage!,
     route,
     testAddress,
+    testNote,
   );
   const transport = requesterDelivery(dir, route);
   if (!(await transport.allowed(notice.sender))) throw new Error("需求方已不在目标工作区或通知群");

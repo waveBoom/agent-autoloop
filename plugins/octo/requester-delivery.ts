@@ -1,7 +1,7 @@
 import { readFileSync } from "node:fs";
 import { join } from "node:path";
 import { readSettings, sendPayload } from "./channel.ts";
-import { isWorkspaceMember, type Settings } from "./intake-gateway.ts";
+import { isWorkspaceMember, resolveAssignee, type Settings } from "./intake-gateway.ts";
 import { issueUrl } from "./intake.ts";
 
 export function requesterCard(text: string) {
@@ -79,6 +79,7 @@ export function requesterDelivery(dir: string, route: ReturnType<typeof readRequ
     sendPayload(transport, requesterMention(cardRef, text, uid, name), AbortSignal.timeout(30_000));
   return {
     mention,
+    resolveMember: (value: string) => resolveAssignee(memberSettings, value),
     async allowed(uid: string) {
       if (!(await isWorkspaceMember(memberSettings, uid))) return false;
       const endpoint = transport.endpoint.replace(/sendMessage$/, `groups/${group}/members`);
