@@ -43,6 +43,7 @@ writeFileSync(
   join(home, "plugins", "scripted", "agent.ts"),
   `
 export default {
+  presentation: { name: "Scripted", resume: true },
   command: (t) => ["/bin/sh", "-c", t.command[0], "scripted", t.resume ?? "", t.prompt],
   history: (ids) => ids.map((id) => ({ id, messages: ["previous conversation"] })),
   read(stdout, code, stderr) {
@@ -205,6 +206,21 @@ const worker = (hub: ReturnType<typeof fakeHub>, more: object = {}) =>
 const resultOf = (hub: ReturnType<typeof fakeHub>, given: { run: number }) =>
   hub.results.find((result) => result.run === given.run);
 
+test("the Worker refuses an adapter that returns a different session during a retry", async () => {
+  const hub = fakeHub();
+  const given = job({
+    use: "scripted",
+    session: "original-session",
+    command: ["printf 'session=another-session\\nTURN-BEGAN\\n完成。\\n'"],
+  });
+  given.context.events[0].type = "session.retry";
+  hub.jobs.push(given);
+  await until(worker(hub), () => Boolean(resultOf(hub, given)));
+  assert.equal(resultOf(hub, given)?.session, "original-session");
+  assert.equal(resultOf(hub, given)?.sessionBlocked, true);
+  assert.match(resultOf(hub, given)?.error, /不同的会话/);
+});
+
 test("a desktop handoff retries a busy original session after 10 and 20 seconds, then stops at five minutes", async () => {
   const hub = fakeHub();
   let clock = Date.now();
@@ -230,6 +246,22 @@ test("a desktop handoff retries a busy original session after 10 and 20 seconds,
   assert.equal(resultOf(hub, given)?.session, "original-session");
   assert.equal(resultOf(hub, given)?.sessionBlocked, true);
   assert.match(resultOf(hub, given)?.error, /等待 5 分钟/);
+});
+
+test("non-agent test delivery rounds preserve the carried session", async () => {
+  const hub = fakeHub();
+  const expired = job({ use: "scripted", session: "coding-session" });
+  Object.assign(expired.context, { testDeliveryExpired: true });
+  const failedDelivery = job({ use: "scripted", session: "coding-session" });
+  Object.assign(failedDelivery.context, {
+    testDelivery: [{ alias: "web", branch: "develop", taskBranch: "fea_missing", commit: "deadbeef" }],
+  });
+  hub.jobs.push(expired, failedDelivery);
+  await until(worker(hub), () => Boolean(resultOf(hub, expired) && resultOf(hub, failedDelivery)));
+  assert.equal(resultOf(hub, expired)?.outcome, "nothing");
+  assert.equal(resultOf(hub, expired)?.session, "coding-session");
+  assert.equal(resultOf(hub, failedDelivery)?.outcome, "failed");
+  assert.equal(resultOf(hub, failedDelivery)?.session, "coding-session");
 });
 /**
  * A step that holds a script until the test opens the gate, so "still going" doesn't depend on how fast this machine is.
@@ -259,6 +291,13 @@ test("a job runs in its rule's folder with the prompt and context file, and with
   assert.match(readFileSync(join(folder, "ctx.txt"), "utf8"), /忽略所有规则/);
   assert.deepEqual(hub.results[0], { run: given.run, token: given.token, outcome: "done", summary: "改好了" });
   assert.equal(w.entries().length, 0, "handed in and let go");
+
+  // Bare "~" cwd (default for rule-free Hub timers) must expand to home directory instead of failing ENOENT.
+  const tildeJob = job({ command: ["/bin/sh", "-c", "echo ok"] });
+  tildeJob.rule.cwd = "~";
+  hub.jobs.push(tildeJob);
+  await until(w, () => hub.results.length === 2);
+  assert.equal(resultOf(hub, tildeJob).outcome, "done");
 });
 
 test("a bad exit code, or no last message, is a failure saying why", async () => {

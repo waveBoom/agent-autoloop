@@ -5,7 +5,7 @@ import { test } from "node:test";
 import { parseRules } from "../protocol/rules.ts";
 import { World } from "../sim/world.ts";
 
-test("local debugging holds queued work until the matching handoff returns", () => {
+test("local debugging holds queued work until every repository handoff returns", () => {
   const world = new World();
   try {
     const issue = { rule: "one", subject: "issue-debug" };
@@ -19,6 +19,9 @@ test("local debugging holds queued work until the matching handoff returns", () 
     });
     world.restart();
     assert.equal(world.call("claimNext", "w1", "paused"), null);
+    const api = { ...issue, action: "local-debug-start", name: "api", original: "refs/heads/main" };
+    assert.throws(() => world.call("issueDisposition", { ...api, repo: "/repo" }), /正在调试/);
+    const { localDebug: apiDebug } = world.call("issueDisposition", { ...api, repo: "/api-repo" });
     assert.throws(
       () =>
         world.call("issueDisposition", {
@@ -30,6 +33,9 @@ test("local debugging holds queued work until the matching handoff returns", () 
       /状态已变化/,
     );
     world.call("issueDisposition", { ...issue, action: "local-debug-return", name: "web", handoff: localDebug.id });
+    world.restart();
+    assert.equal(world.call("claimNext", "w1", "still-paused"), null);
+    world.call("issueDisposition", { ...issue, action: "local-debug-return", name: "api", handoff: apiDebug.id });
     assert.ok(world.call("claimNext", "w1", "resumed"));
   } finally {
     world.view.close();
@@ -248,6 +254,50 @@ test("a comment queued during execution resumes the finished session after repla
     load();
     event("moved", "task.comment", "issue-1");
     assert.equal(claim("moved", "w2").session, null);
+  } finally {
+    world.view.close();
+  }
+});
+
+test("a follow-up comment still resumes the original session after a non-agent round without a new session", () => {
+  const world = new World();
+  const config = {
+    sources: { app: { name: "任务" } },
+    agents: { dev: { name: "开发", worker: "w1", use: "codex", access: "edit" } },
+    rules: [
+      {
+        name: "开发",
+        when: { source: "app", types: ["task.created", "task.comment"] },
+        to: "dev",
+        cwd: "/work",
+        prompt: "处理",
+        parallel: 2,
+        resumeOn: ["task.comment"],
+      },
+    ],
+  };
+  const claim = (id: string) => world.call("claimNext", "w1", id);
+  try {
+    world.call("rules", parseRules(JSON.stringify(config), 0, "UTC"));
+    world.call("ingest", "app", { id: "created", type: "task.created", subject: "issue-delivery" });
+    const first = claim("first");
+    world.finish(first.run, {
+      outcome: "done",
+      session: "coding-session",
+      ask: [{ key: "ship", title: "确认提测", text: "是否推送", options: ["确认提测", "退回"] }],
+    });
+    // Card answer enqueues a follow-up round carrying resume="coding-session",
+    // e.g. a Worker-side deliverTest push that finishes without launching Codex or reporting `session`.
+    world.call("answer", 1, { by: "本人", choice: 0 });
+    const delivery = claim("delivery");
+    assert.equal(delivery.session, "coding-session");
+    world.finish(delivery.run, { outcome: "done", summary: "测试分支已推送：develop" });
+    assert.equal(world.view.get("runs", delivery.run)?.session, null);
+    assert.equal(world.view.get("runs", delivery.run)?.resume, "coding-session");
+
+    world.call("ingest", "app", { id: "after-delivery", type: "task.comment", subject: "issue-delivery" });
+    const followup = claim("after-delivery");
+    assert.equal(followup.session, "coding-session");
   } finally {
     world.view.close();
   }

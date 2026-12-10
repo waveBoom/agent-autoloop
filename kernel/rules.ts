@@ -2,7 +2,7 @@
 // here, in protocol/rules.ts.
 export type Access = "read" | "edit" | "full";
 export type Source = { name: string; adapter?: string };
-type AgentOptions = { model?: string; effort?: string; command?: string[]; timeout?: number };
+type AgentOptions = { model?: string; effort?: string; command?: string[]; timeout?: number; planApproval?: boolean };
 export type Agent = AgentOptions & { name: string; worker: string; use: string; access: Access };
 export type Channel = { name: string; answerers?: string[]; links?: boolean; planApprovals?: boolean };
 export type Tell = "always" | "needed" | "never";
@@ -34,6 +34,28 @@ export type Rules = Registered & { timezone: string; askFirst: string[]; rules: 
 
 /** The source of what the clock makes happen. */
 export const SCHEDULE = "schedule";
+export const FREE_TIMER_RULE = "定时任务";
+
+export function freeTimerRule(to: string, cwd?: string | null): Rule {
+  return {
+    name: FREE_TIMER_RULE,
+    when: { cron: "0 0 1 1 *" },
+    to,
+    cwd: cwd?.trim() || "~",
+    group: FREE_TIMER_RULE,
+    parallel: 4,
+    tell: "needed",
+    prompt:
+      "按本人设定的定时任务说明直接执行检查或操作，并简明汇报结果；仅在遇到阻塞（如锁屏、缺凭据）或超出本次明确指令的高风险操作时提问确认。",
+  };
+}
+
+export function resolveRule(rules: Rules, name: string, agent?: string | null, cwd?: string | null): Rule | undefined {
+  const matched = rules.rules.find((rule) => rule.name === name);
+  if (matched) return matched;
+  if (name === FREE_TIMER_RULE && agent && rules.agents[agent]) return freeTimerRule(agent, cwd);
+  return undefined;
+}
 
 function typeMatch(pattern: string, type: string) {
   return pattern === "*" || pattern === type || (pattern.endsWith(".*") && type.startsWith(pattern.slice(0, -1)));

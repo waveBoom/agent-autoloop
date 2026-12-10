@@ -5,6 +5,87 @@ import { createHandler } from "../kernel/http.ts";
 import { digest } from "../kernel/credentials.ts";
 import { environment, rules as fixtureRules, World } from "../sim/world.ts";
 
+test("issue wording can select investigation without a tag or comment", () => {
+  for (const [summary, detail, expected] of [
+    ["ADM-271 [TVM] Bug 问题排查：媒体丢失", "", true],
+    ["ADM-271 媒体丢失", "## 问题排查\n核对媒体覆盖路径", true],
+    ["ADM-271 媒体丢失", "请排查媒体覆盖路径。", true],
+    ["ADM-271 新增问题排查工具", "背景：之前遇到 Bug。", undefined],
+  ] as const) {
+    const world = new World();
+    try {
+      world.call("rules", {
+        ...fixtureRules,
+        rules: [{ ...fixtureRules.rules[0], when: { source: "app", types: ["task.created"] } }],
+      });
+      world.call("ingest", "app", {
+        id: "created",
+        type: "task.created",
+        subject: "loop:workspace:issue",
+        summary,
+        detail,
+      });
+      assert.equal(world.call("claimNext", "w1", "investigate").context.investigationOnly, expected);
+    } finally {
+      world.view.close();
+    }
+  }
+});
+
+test("a code-only investigation cannot propose a repair until a later comment requests it", () => {
+  const world = new World();
+  const subject = "loop:workspace:investigation";
+  const proposal = {
+    outcome: "done",
+    ask: [{ key: "development-plan", title: "修复方案", text: "改代码", options: ["确认方案和范围", "退回修改"] }],
+  };
+  const comment = (id: string, content: string) =>
+    world.call("ingest", "app", {
+      id,
+      type: "task.comment",
+      subject,
+      detail: `新增评论：\n${content}\n\n任务描述：\n排查媒体丢失`,
+    });
+  try {
+    world.call("rules", {
+      ...fixtureRules,
+      rules: [
+        {
+          ...fixtureRules.rules[0],
+          planApproval: true,
+          when: { source: "app", types: ["task.created", "task.comment"] },
+        },
+      ],
+    });
+    world.call("ingest", "app", {
+      id: "created",
+      type: "task.created",
+      subject,
+      detail: "任务类型：问题排查\n\n排查媒体丢失",
+    });
+    comment("code-only", "本轮只查代码逻辑，暂不需要补充其他信息。");
+    const first = world.call("claimNext", "w1", "investigate");
+    assert.equal(first.context.investigationOnly, true);
+    assert.match(world.finish(first.run, proposal).rejected[0]?.reason ?? "", /只读排查/);
+    assert.equal(world.view.get("cards", 1), undefined);
+    comment("unrelated", "附另一个例子。");
+    const next = world.call("claimNext", "w1", "another-example");
+    assert.equal(next.context.investigationOnly, true);
+    world.finish(next.run, { outcome: "done" });
+    comment("repair", "请按结论修复媒体覆盖问题。");
+    const repair = world.call("claimNext", "w1", "propose-repair");
+    assert.equal(repair.context.investigationOnly, undefined);
+    assert.deepEqual(world.finish(repair.run, proposal).rejected, []);
+    assert.equal(world.view.get("cards", 1)?.state, "open");
+    comment("return-to-investigation", "本轮只查代码逻辑，暂不需要补充其他信息。");
+    const restrictedAgain = world.call("claimNext", "w1", "investigate-again");
+    assert.equal(restrictedAgain.context.investigationOnly, true);
+    assert.match(world.finish(restrictedAgain.run, proposal).rejected[0]?.reason ?? "", /只读排查/);
+  } finally {
+    world.view.close();
+  }
+});
+
 test("a clarification uses the original issue and does not create an approval card", () => {
   const world = new World();
   const subject = "loop:workspace:issue";
@@ -252,8 +333,7 @@ test("only an owner's approval of the current plan enables editing for its conti
         subject: "issue-1",
         ...(type === "task.created" && { link: issueLink }),
       });
-    const propose = (claim: string) => {
-      const job = world.call("claimNext", "w1", claim);
+    const finishPlan = (job: { run: number; agent: { access: string } }) => {
       assert.equal(job.agent.access, "read");
       world.finish(job.run, {
         outcome: "done",
@@ -268,6 +348,10 @@ test("only an owner's approval of the current plan enables editing for its conti
           },
         ],
       });
+    };
+    const propose = (claim: string) => {
+      const job = world.call("claimNext", "w1", claim);
+      finishPlan(job);
       return job;
     };
     event("one", "task.created");
@@ -277,11 +361,13 @@ test("only an owner's approval of the current plan enables editing for its conti
     world.call("delivered", "octo", 1, 1, click.ref);
     event("two", "task.comment");
     const before = world.log.length;
-    assert.throws(() => world.call("answer", 1, { choice: 0, by: "本人" }), /方案已过期/);
-    assert.throws(() => world.call("answer", 1, click), /方案已过期/);
+    assert.deepEqual(world.call("answer", 1, { choice: 0, by: "本人" }), { changed: false, state: "closed" });
+    assert.deepEqual(world.call("answer", 1, click), { changed: false, state: "closed" });
     assert.equal(world.log.length, before);
-    assert.equal(world.view.get("cards", 1)?.state, "open");
-    propose("second");
+    assert.match(world.view.get("cards", 1)?.result, /新输入.*过期/);
+    assert.equal(world.call("nextCard", "octo").state, "closed");
+    world.call("delivered", "octo", 1, 2, click.ref);
+    assert.ok(!propose("second").context.open.some((card: { card: number }) => card.card === 1));
     const card = world.call("nextCard", "octo");
     assert.equal(card.planApproval, true);
     assert.equal(card.sourceLink, issueLink);
@@ -309,8 +395,83 @@ test("only an owner's approval of the current plan enables editing for its conti
     const followup = world.call("claimNext", "w1", "fifth");
     assert.equal(followup.agent.access, "read");
     assert.equal(followup.context.approvedPlan, undefined);
+    event("five", "task.comment");
+    finishPlan(followup);
+    assert.equal(world.view.get("cards", 4)?.state, "closed");
   } finally {
     world.view.close();
+  }
+});
+
+test("self-test answers can carry a delivery candidate without restoring development approval", () => {
+  for (const scenario of ["automatic", "recover", "new input", "unrelated question"]) {
+    const world = new World();
+    const rule = "开发";
+    const subject = "loop:adm:task-1";
+    const targets = [{ alias: "api", taskBranch: "fea_ADM292", branch: "develop", commit: "a".repeat(40) }];
+    const review = () => world.view.get("config", `issue:${JSON.stringify([rule, subject])}`)?.reviewCard;
+    const ask = (key: string) => ({ key, title: "继续自测", text: "核对本地结果", options: ["继续", "暂缓"] });
+    const next = (claim: string) => world.call("claimNext", "w1", claim);
+    try {
+      world.call(
+        "rules",
+        parseRules(
+          JSON.stringify({
+            sources: { app: { name: "来源" } },
+            agents: { dev: { name: "开发", worker: "w1", use: "codex", access: "edit" } },
+            rules: [
+              {
+                name: rule,
+                when: { source: "app", types: ["task.created", "task.comment"] },
+                to: "dev",
+                cwd: "/work",
+                prompt: "处理",
+                parallel: 1,
+                planApproval: true,
+              },
+            ],
+          }),
+          0,
+          "UTC",
+        ),
+      );
+      world.call("ingest", "app", { id: "create", type: "task.created", subject, summary: "ADM-292 自测" });
+      world.finish(next("plan").run, {
+        outcome: "done",
+        ask: [{ ...ask("development-plan"), options: ["确认方案和范围", "退回修改"], repositories: ["api"] }],
+      });
+      world.call("answer", 1, { by: "本人", choice: 0 });
+      world.finish(next("code").run, { outcome: "done", ask: [ask("local-self-test")] });
+      world.call("answer", 2, { by: "本人", choice: 0 });
+      world.finish(next("test").run, {
+        outcome: "done",
+        ask: [ask(scenario === "unrelated question" ? "unrelated" : "local-self-test-db-blocked")],
+      });
+      world.call("answer", 3, { by: "本人", choice: 0 });
+      const continued = next("continue");
+      assert.equal(continued.context.approvedPlan, undefined);
+      assert.equal(continued.agent.access, "read");
+      assert.deepEqual(
+        continued.context.testCandidateRepositories,
+        scenario === "unrelated question" ? undefined : ["api"],
+      );
+      if (scenario === "new input") world.call("ingest", "app", { id: "comment", type: "task.comment", subject });
+      if (scenario === "recover") {
+        world.finish(continued.run, { outcome: "done", selfTestPassed: true });
+        const first = world.call("requestTestReview", continued.run, { testDelivery: targets });
+        const again = world.call("requestTestReview", continued.run, { testDelivery: targets });
+        assert.equal(first.card, again.card);
+      } else {
+        world.finish(continued.run, { outcome: "done", selfTestPassed: true, testDelivery: targets });
+      }
+      if (scenario === "automatic" || scenario === "recover") {
+        const card = world.view.get("cards", review());
+        assert.equal(card?.state, "open");
+        assert.deepEqual(JSON.parse(card?.about), targets);
+      } else assert.equal(review() ?? null, null);
+    } finally {
+      world.view.close();
+    }
   }
 });
 
@@ -388,11 +549,14 @@ test("test branch approval queues the merge before notification", async () => {
     assert.equal(stage()?.stage, "coding");
     world.finish(coding, {
       outcome: "done",
+      summary: "修复导出监测代码时新媒体别名未命中问题",
       testDelivery: targets,
     });
     const delivery = stage()?.reviewCard;
     assert.equal(stage()?.stage, "test_merge_review");
+    assert.equal(stage()?.deployment?.changeSummary, "修复导出监测代码时新媒体别名未命中问题");
     const card = world.view.get("cards", delivery);
+    assert.match(card?.text ?? "", /本轮简述：修复导出监测代码时新媒体别名未命中问题/);
     assert.match(
       card?.text ?? "",
       /仓库：web\n任务分支：fea_ADM257[^\n]*\n测试分支：develop\n测试地址：https:\/\/web\.example\.test\//,
@@ -411,11 +575,13 @@ test("test branch approval queues the merge before notification", async () => {
     assert.deepEqual(retry.context.testDelivery, merge.context.testDelivery);
     const finished = world.finish(retry.run, {
       outcome: "done",
+      summary: "测试分支已推送",
       testBranchesPushed: ["develop"],
       testRepositoriesPushed: ["web", "api"],
     });
     assert.equal(finished.notifyIssue, "ADM-1");
     assert.equal(stage()?.stage, "test_approved");
+    assert.equal(stage()?.deployment?.changeSummary, "修复导出监测代码时新媒体别名未命中问题");
     record("test-notified", { receipt: "auto-1", expectedStageAt: stage()?.stageAt });
     assert.equal(stage()?.stage, "testing");
   } finally {

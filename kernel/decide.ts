@@ -6,17 +6,19 @@ import { deadlines, MINUTE, offlineCard, OFFLINE_AFTER, RUN_LEASE, SEEN_EVERY, W
 import { AuthError, Conflict, InputError, NotFound } from "./errors.ts";
 import { manualStatusLabels } from "./issue-progress.ts";
 import { localRecordsOf } from "./local-records.ts";
-import { requiresOriginalSession } from "../protocol/job.ts";
+import { isSessionLink, requiresOriginalSession } from "../protocol/job.ts";
 import { iso, rows, type Change, type Fact, type Row, type Table, type View } from "./evolve.ts";
 import {
   agentsOf,
   cardView,
   configuration,
   eventsOf,
+  investigationOnly,
   isCurrentPlan,
   jobOf,
   openInScope,
   sourceOf,
+  testCandidateRepositories,
   waitingOn,
   workerOf,
   workers,
@@ -24,8 +26,10 @@ import {
 import {
   cronOf,
   eventRule,
+  FREE_TIMER_RULE,
   PLAN_KEY,
   PLAN_OPTIONS,
+  resolveRule,
   SCHEDULE,
   typeMatches,
   worktreesOf,
@@ -119,13 +123,22 @@ function add(draft: Draft, table: Table, fields: Row) {
   return put(draft, table, id, { ...fields, id });
 }
 
-const ruleNamed = (draft: Draft, name: string) => draft.rules.rules.find((rule) => rule.name === name);
+const ruleNamed = (draft: Draft, name: string, agent?: string | null, cwd?: string | null) =>
+  resolveRule(draft.rules, name, agent, cwd);
 function assignQueued(draft: Draft, run: Row) {
   const config = draft.view.get("config", "rules")!;
-  const rule = (config.value as Rules).rules.find((rule) => rule.name === run.rule);
+  const rule = resolveRule(config.value as Rules, run.rule, run.pinned_agent ?? run.agent, run.pinned_cwd);
   if (!rule) return;
-  const session = rule.to === run.agent ? {} : nulls("session", "resume");
-  put(draft, "runs", run.id, { agent: rule.to, rules_version: config.version, ...session });
+  const target = run.pinned_agent && (config.value as Rules).agents[run.pinned_agent] ? run.pinned_agent : rule.to;
+  const previous = configuration(draft.view, run.rules_version)?.agents[run.agent];
+  const next = (config.value as Rules).agents[target];
+  const same =
+    target === run.agent &&
+    previous?.use === next?.use &&
+    previous?.worker === next?.worker &&
+    JSON.stringify(previous?.command) === JSON.stringify(next?.command);
+  const session = same ? {} : nulls("session", "resume", "pinned_session", "link");
+  put(draft, "runs", run.id, { agent: target, rules_version: config.version, ...session });
 }
 const threadOf = (run: Row) => ({ rule: run.rule, lane: run.lane, grp: run.grp });
 const hopsOf = (draft: Draft, run: Row) => Math.max(0, ...eventsOf(draft.view, run.id).map((event) => event.hops ?? 0));
@@ -211,16 +224,40 @@ function businessStage(draft: Draft, rule: string, subject: string, stage: strin
 const issueClosed = (draft: Draft, rule: Rule, subject: string) =>
   subject && draft.view.get("config", issueKey(rule.name, subject))?.closed === true;
 
-function enqueue(draft: Draft, rule: Rule, event: number, subject: string, resume?: string | null) {
+function enqueue(
+  draft: Draft,
+  rule: Rule,
+  event: number,
+  subject: string,
+  resume?: string | null,
+  agentOverride?: string | null,
+  cwdOverride?: string | null,
+) {
   const lane = rule.parallel ? subject : "";
   const rulesVersion = draft.view.get("config", "rules")!.version;
+  const target = agentOverride && draft.rules.agents[agentOverride] ? agentOverride : rule.to;
+  const pinnedCwd = cwdOverride?.trim() || null;
   const stamps = { not_before: draft.at, created_at: draft.at, rules_version: rulesVersion };
-  const isSameQueued = (run: Row) => run.rule === rule.name && run.lane === lane && run.state === "queued";
+  const isSameQueued = (run: Row) =>
+    run.rule === rule.name &&
+    run.lane === lane &&
+    run.state === "queued" &&
+    (run.pinned_agent ?? rule.to) === target &&
+    (run.pinned_cwd ?? null) === pinnedCwd;
   const run =
     rows(draft.view, "runs", { rule: rule.name, lane, state: "queued" }).find(isSameQueued) ??
-    add(draft, "runs", { rule: rule.name, agent: rule.to, grp: rule.group, lane, state: "queued", ...stamps });
+    add(draft, "runs", {
+      rule: rule.name,
+      agent: target,
+      ...(target !== rule.to && { pinned_agent: target }),
+      ...(pinnedCwd && { pinned_cwd: pinnedCwd }),
+      grp: rule.group,
+      lane,
+      state: "queued",
+      ...stamps,
+    });
   put(draft, "run_events", `${run.id}:${event}`, { run_id: run.id, event_id: event });
-  if (resume && !run.pinned_session) put(draft, "runs", run.id, { resume });
+  if (resume && !run.pinned_session && target === rule.to) put(draft, "runs", run.id, { resume });
   return run.id;
 }
 
@@ -281,6 +318,11 @@ function ingest(draft: Draft, source: string, given: unknown) {
     } else if (event.type.endsWith(".created") && !draft.view.get("config", key)?.stage) {
       businessStage(draft, rule.name, event.subject, "accepted");
     }
+    if (event.subject && rule.planApproval) {
+      for (const card of rows(draft.view, "cards", { state: "open", rule: rule.name, lane: event.subject, source })) {
+        if (card.plan_approval) closeCard(draft, card, "收到新输入，开发方案已过期，请等候重新提交。");
+      }
+    }
     enqueue(draft, rule, id, event.subject);
   }
   return { event: id, duplicate: false, routed };
@@ -320,8 +362,11 @@ function cardFromReceipt(draft: Draft, run: Row, kind: string, card: Row, planAp
     ...(sourceTitle && { source_title: sourceTitle }),
   });
   const saved = draft.view.get("cards", result.card);
-  if (planApproval && saved && isCurrentPlan(draft.view, saved, run.agent, run.rules_version))
-    businessStage(draft, run.rule, run.lane, "plan_review");
+  if (planApproval && saved?.state === "open") {
+    const version = draft.view.get("config", "rules")!.version;
+    if (isCurrentPlan(draft.view, saved, run.agent, version)) businessStage(draft, run.rule, run.lane, "plan_review");
+    else closeCard(draft, saved, "方案提交时已过期，请等候重新提交。");
+  }
 }
 
 /** Notices what has gone quiet: a worker that stopped coming, a run its worker stopped mentioning. */
@@ -381,7 +426,8 @@ function followupSession(draft: Draft, run: Row): string | undefined {
     1,
     true,
   );
-  if (!previous?.session || !["done", "nothing"].includes(previous.state) || previous.agent !== rule.to) return;
+  const session = previous?.session ?? previous?.resume;
+  if (!session || !["done", "nothing"].includes(previous.state) || previous.agent !== rule.to) return;
   const old = configuration(draft.view, previous.rules_version);
   const oldRule = old?.rules.find((item) => item.name === rule.name);
   const oldAgent = old?.agents[previous.agent];
@@ -398,21 +444,24 @@ function followupSession(draft: Draft, run: Row): string | undefined {
     JSON.stringify(oldAgent.command) !== JSON.stringify(agent.command)
   )
     return;
-  return previous.session;
+  return session;
 }
 
 function claimNext(draft: Draft, worker: string, claim: string) {
   const agents = agentsOf(draft.view, worker);
   const runs = rows(draft.view, "runs", { state: ["queued", "claimed"] });
   const claimed = runs.filter((run) => run.state === "claimed");
-  const groupLimit = (group: string) => draft.rules.rules.find((rule) => rule.group === group)?.parallel ?? 1;
+  const groupLimit = (group: string) =>
+    draft.rules.rules.find((rule) => rule.group === group)?.parallel ?? (group === FREE_TIMER_RULE ? 4 : 1);
   const claimable = (run: Row) => {
     const disposition = draft.view.get("config", issueKey(run.rule, run.lane));
+    const rule = ruleNamed(draft, run.rule, run.pinned_agent ?? run.agent, run.pinned_cwd);
+    const targetAgent = run.pinned_agent && draft.rules.agents[run.pinned_agent] ? run.pinned_agent : (rule?.to ?? "");
     return (
       run.state === "queued" &&
-      agents.includes(ruleNamed(draft, run.rule)?.to ?? "") &&
+      agents.includes(targetAgent) &&
       Date.parse(run.not_before) <= draft.now &&
-      ruleNamed(draft, run.rule) &&
+      rule &&
       !disposition?.appHandoff &&
       !disposition?.localDebug &&
       !rows(draft.view, "runs", { rule: run.rule, lane: run.lane, state: "queued", session_blocked: 1 }, 1).length &&
@@ -460,7 +509,7 @@ function retryLater(draft: Draft, run: Row, result: Result) {
   }
   for (const notice of result.notice ?? []) cardFromReceipt(draft, run, "notice", notice);
   const failure = { attempts, error, ...unclaimed };
-  if (!ruleNamed(draft, run.rule)) {
+  if (!ruleNamed(draft, run.rule, run.pinned_agent ?? run.agent, run.pinned_cwd)) {
     put(draft, "runs", id, failure);
     stopRun(draft, run, "rule-gone", ...ruleGone(run));
     return rejected;
@@ -512,6 +561,53 @@ function scheduleReview(draft: Draft, run: Row, later: Later) {
   add(draft, "timers", { ...fields, rule, lane, key: later.key, source, event_id: null, created_at: draft.at });
 }
 
+function createTestReview(
+  draft: Draft,
+  run: Row,
+  targets: NonNullable<Result["testDelivery"]>,
+  summary: unknown = run.summary,
+) {
+  const { id } = run;
+  const source = sourceOf(draft.view, id);
+  const origin = rows(draft.view, "events", { subject: run.lane, source }).find((event) =>
+    event.type.endsWith(".created"),
+  );
+  const cleanedSummary = typeof summary === "string" ? summary.replace(/\s*\r?\n\s*/g, " ").trim() : "";
+  const changeSummary =
+    [...cleanedSummary].length > 200 ? `${[...cleanedSummary].slice(0, 200).join("")}…` : cleanedSummary;
+  const deployment = { version: `run-${id}`, environment: "测试分支", ...(changeSummary && { changeSummary }) };
+  const review = createCard(draft, {
+    key: `test-review:${issueKey(run.rule, run.lane)}:${deployment.version}`,
+    once: true,
+    kind: "ask",
+    title: `${origin?.summary?.split(" ", 1)[0] ?? run.rule} · 确认提测`,
+    text: [
+      "需求分支已推送，自测通过。确认后推送所有列出的测试分支，全部成功后通知需求方。",
+      ...(changeSummary ? [`本轮简述：${changeSummary}`] : []),
+      ...targets.map(({ alias, branch, commit, taskBranch, testAddress }) =>
+        [
+          `仓库：${alias}`,
+          `任务分支：${taskBranch ?? "未记录"} · ${commit.slice(0, 12)}`,
+          `测试分支：${branch}`,
+          `测试地址：${testAddress ?? "未配置"}`,
+        ].join("\n"),
+      ),
+    ].join("\n\n"),
+    about: JSON.stringify(targets),
+    options: ["确认提测", "退回修改"],
+    ...threadOf(run),
+    source,
+    run: id,
+    agent: run.agent,
+    session: draft.view.get("runs", id)?.session,
+    source_title: origin?.summary,
+    source_link: origin?.link,
+  });
+  if (!review.duplicate)
+    businessStage(draft, run.rule, run.lane, "test_merge_review", { deployment, reviewCard: review.card });
+  return review;
+}
+
 /** A receipt takes effect here, all of it in the one fact. */
 function applyReceipt(draft: Draft, run: Row, result: Result) {
   const { id } = run;
@@ -542,46 +638,15 @@ function applyReceipt(draft: Draft, run: Row, result: Result) {
       stageLabel: `测试分支已推送: ${[...new Set(verifiedBranches)].sort().join("、")}`,
     });
   }
+  const candidateRepositories = context?.approvedRepositories ?? context?.testCandidateRepositories;
   if (
     result.testDelivery &&
-    context?.approvedPlan &&
     run.lane?.startsWith("loop:") &&
     !issue?.closed &&
     !rows(draft.view, "runs", { rule: run.rule, lane: run.lane, state: "queued" }).length &&
-    result.testDelivery.every(({ alias }) => context.approvedRepositories?.includes(alias))
+    result.testDelivery.every(({ alias }) => candidateRepositories?.includes(alias))
   ) {
-    const source = sourceOf(draft.view, id);
-    const origin = rows(draft.view, "events", { subject: run.lane, source }).find((event) =>
-      event.type.endsWith(".created"),
-    );
-    const deployment = { version: `run-${id}`, environment: "测试分支" };
-    const review = createCard(draft, {
-      key: `test-review:${issueKey(run.rule, run.lane)}:${deployment.version}`,
-      once: true,
-      kind: "ask",
-      title: `${origin?.summary?.split(" ", 1)[0] ?? run.rule} · 确认提测`,
-      text: [
-        "需求分支已推送，自测通过。确认后推送所有列出的测试分支，全部成功后通知需求方。",
-        ...result.testDelivery.map(({ alias, branch, commit, taskBranch, testAddress }) =>
-          [
-            `仓库：${alias}`,
-            `任务分支：${taskBranch ?? "未记录"} · ${commit.slice(0, 12)}`,
-            `测试分支：${branch}`,
-            `测试地址：${testAddress ?? "未配置"}`,
-          ].join("\n"),
-        ),
-      ].join("\n\n"),
-      about: JSON.stringify(result.testDelivery),
-      options: ["确认提测", "退回修改"],
-      ...threadOf(run),
-      source,
-      run: id,
-      agent: run.agent,
-      session: draft.view.get("runs", id)?.session,
-      source_title: origin?.summary,
-      source_link: origin?.link,
-    });
-    businessStage(draft, run.rule, run.lane, "test_merge_review", { deployment, reviewCard: review.card });
+    createTestReview(draft, run, result.testDelivery, summary);
   }
   put(draft, "runs", id, { state: result.outcome, finished_at: draft.at, summary, error: null, cancel_at: null });
   closeOpen(draft, (key) => key === `run:${id}:failing`, "后来跑成了");
@@ -603,6 +668,10 @@ function applyReceipt(draft: Draft, run: Row, result: Result) {
   const runRule = configuration(draft.view, run.rules_version).rules.find((item) => item.name === run.rule);
   for (const ask of result.ask ?? []) {
     const planApproval = Boolean(runRule?.planApproval && ask.key === PLAN_KEY);
+    if (planApproval && investigationOnly(draft.view, run)) {
+      rejected.push({ what: "ask", reason: "当前仅限只读排查，收到明确的修复请求后才可提交修复方案" });
+      continue;
+    }
     if (planApproval && (!run.lane || JSON.stringify(ask.options) !== JSON.stringify(PLAN_OPTIONS))) {
       rejected.push({ what: "ask", reason: "开发方案需要有效的 subject 和固定的确认选项" });
       continue;
@@ -652,10 +721,11 @@ function finish(draft: Draft, id: number, token: string, given: unknown) {
   const before = result.testBranchesPushed && draft.view.get("config", issueKey(run.rule, run.lane));
   const review = before?.stage === "test_merging" && draft.view.get("cards", before.reviewCard);
   const session = result.session ?? run.session;
+  const model = result.model ?? run.model ?? null;
   const usage = result.usage
     ? JSON.stringify(addUsage(run.usage ? JSON.parse(run.usage) : undefined, result.usage))
     : run.usage;
-  put(draft, "runs", id, { last_issued: run.issued, last_result: hash, issued: null, session, usage });
+  put(draft, "runs", id, { last_issued: run.issued, last_result: hash, issued: null, session, model, usage });
   let rejected: Rejected[] = [];
   if (result.sessionBlocked) {
     if (!eventsOf(draft.view, id).some(({ type }) => requiresOriginalSession(type)))
@@ -748,7 +818,8 @@ function answer(draft: Draft, id: number, given: Row) {
   const optionCount = JSON.parse(card.options).length;
   const inRange = Number.isInteger(given.choice) && given.choice >= 0 && given.choice < optionCount;
   if (given.choice === undefined ? !text : !inRange) throw new InputError("没有这个选项");
-  const rule = card.rule ? ruleNamed(draft, card.rule) : undefined;
+  const originRun = card.run_id ? draft.view.get("runs", card.run_id) : undefined;
+  const rule = card.rule ? ruleNamed(draft, card.rule, card.agent, originRun?.pinned_cwd) : undefined;
   const { lane: subject, title: summary, hops = 0 } = card;
   if (card.key.startsWith("test-review:")) {
     if (
@@ -779,6 +850,8 @@ function answer(draft: Draft, id: number, given: Row) {
         deployment: current.deployment,
         reviewCard: id,
       });
+    } else if (given.choice === undefined && text && rule) {
+      businessStage(draft, card.rule, subject, "accepted", { evidence: text });
     } else {
       if (given.choice !== 1 || !text || !rule) throw new InputError("退回时请填写修改意见");
       businessStage(draft, card.rule, subject, "accepted", { evidence: text });
@@ -793,7 +866,16 @@ function answer(draft: Draft, id: number, given: Row) {
   const eventId = recordEvent(draft, card.source ?? SCHEDULE, event, rule ? [rule.name] : []);
   const decision = { choice: given.choice ?? null, answer: text, by: given.by ?? null, decided_at: draft.at };
   put(draft, "cards", id, { state: "decided", ...decision, answer_event: eventId, version: card.version + 1 });
-  if (rule) enqueue(draft, rule, eventId, card.lane, card.agent === rule.to ? card.session : null);
+  if (rule)
+    enqueue(
+      draft,
+      rule,
+      eventId,
+      card.lane,
+      card.agent === rule.to ? card.session : null,
+      originRun?.pinned_agent ?? (card.agent !== rule.to ? card.agent : null),
+      originRun?.pinned_cwd ?? null,
+    );
   return { changed: true, state: "decided" };
 }
 
@@ -813,7 +895,7 @@ function nextCard(draft: Draft, channel: string) {
     }
     const attempt = { tries: delivery.tries + 1, first_try_at: firstTry ?? draft.at, not_before: iso(now + MINUTE) };
     put(draft, "deliveries", key, { card_id: card.id, channel, ...attempt });
-    return cardView(card, draft.env, delivery.ref, draft.rules.channels[channel]?.links === true);
+    return cardView(card, draft.env, delivery.ref, draft.rules.channels[channel]?.links === true, draft.view);
   }
   return null;
 }
@@ -842,12 +924,12 @@ function tick(draft: Draft) {
   const isDue = (timer: Row) => timer.event_id === null && Date.parse(timer.at) <= now;
   const due = rows(draft.view, "timers", { event_id: null }).filter(isDue);
   for (const timer of due.sort((a, b) => a.at.localeCompare(b.at))) {
-    const candidate = ruleNamed(draft, timer.rule);
+    const candidate = ruleNamed(draft, timer.rule, timer.agent, timer.cwd);
     const rule = candidate && !issueClosed(draft, candidate, timer.lane) ? candidate : undefined;
     const event = { id: `timer:${timer.id}`, type: "timer.due", subject: timer.lane, hops: timer.hops ?? 0 };
     const eventId = recordEvent(draft, timer.source, event, rule ? [rule.name] : []);
     put(draft, "timers", timer.id, { event_id: eventId });
-    if (rule) enqueue(draft, rule, eventId, timer.lane, timer.session);
+    if (rule) enqueue(draft, rule, eventId, timer.lane, timer.session, timer.agent ?? null, timer.cwd ?? null);
   }
   sweep(draft);
 }
@@ -856,9 +938,8 @@ function tick(draft: Draft) {
 const HANDLERS: Record<string, (draft: Draft, ...args: any[]) => unknown> = {
   rules(draft, rules) {
     put(draft, "config", "rules", { value: rules, version: draft.seq });
-    const named = new Set(rules.rules.map((rule: Rule) => rule.name));
     for (const run of rows(draft.view, "runs", { state: "queued" })) {
-      if (named.has(run.rule)) assignQueued(draft, run);
+      if (resolveRule(rules, run.rule, run.pinned_agent ?? run.agent, run.pinned_cwd)) assignQueued(draft, run);
       else stopRun(draft, run, "rule-gone", ...ruleGone(run));
     }
     closeOpen(draft, (key) => key.startsWith("rules:"), "改好了");
@@ -901,11 +982,14 @@ const HANDLERS: Record<string, (draft: Draft, ...args: any[]) => unknown> = {
   },
   claimNext,
   started(draft, id, token, given) {
-    const { session, link } = given ?? {};
+    const { session, link, model } = given ?? {};
     for (const [field, value] of Object.entries({ session, link })) {
       if (value !== undefined && (typeof value !== "string" || value.length > 500)) {
         throw new InputError(`${field} 要是 500 字以内的文字`);
       }
+    }
+    if (model !== undefined && (typeof model !== "string" || !model.trim() || model.length > 120)) {
+      throw new InputError("model 要是 120 字以内的非空文字");
     }
     const run = heldRun(draft, id, token, ["claimed"]);
     if (run.lane?.startsWith("loop:")) {
@@ -915,9 +999,43 @@ const HANDLERS: Record<string, (draft: Draft, ...args: any[]) => unknown> = {
         if (current?.stage !== stage) businessStage(draft, run.rule, run.lane, stage);
       }
     }
-    put(draft, "runs", id, { session: session ?? run.session, link: link ?? run.link, seen_at: draft.at });
+    put(draft, "runs", id, {
+      session: session ?? run.session,
+      link: link ?? run.link,
+      model: model?.trim() || run.model || null,
+      seen_at: draft.at,
+    });
   },
   finish,
+  requestTestReview(draft, id, given) {
+    const run = draft.view.get("runs", id);
+    if (!run) throw new NotFound("没有这一轮");
+    const { testDelivery: targets } = parseResult({ outcome: "done", testDelivery: given?.testDelivery });
+    if (!targets?.length || targets.some(({ taskBranch }) => !taskBranch))
+      throw new InputError("请填写已核实的需求分支和自测提交");
+    const scope = { rule: run.rule, lane: run.lane };
+    const key = issueKey(run.rule, run.lane);
+    const issue = draft.view.get("config", key);
+    const existing = rows(draft.view, "cards", { key: `test-review:${key}:run-${id}` }, 1)[0];
+    if (existing) {
+      if (existing.about !== JSON.stringify(targets)) throw new Conflict("本轮已经提交过不同的提测候选");
+      return { card: existing.id, duplicate: true };
+    }
+    const repositories = testCandidateRepositories(draft.view, run);
+    if (
+      run.state !== "done" ||
+      issue?.closed ||
+      issue?.appHandoff ||
+      issue?.localDebug ||
+      ["deployed", "test_merge_review", "test_merging", "test_approved", "testing", "released"].includes(
+        issue?.stage,
+      ) ||
+      rows(draft.view, "runs", scope, 1, true)[0]?.id !== id ||
+      !targets.every(({ alias }) => repositories?.includes(alias))
+    )
+      throw new Conflict("本轮没有可补交的提测候选");
+    return createTestReview(draft, run, targets);
+  },
   issueDisposition(draft, given) {
     const { target, action, reason } = given ?? {};
     if (target !== undefined) {
@@ -1065,14 +1183,16 @@ const HANDLERS: Record<string, (draft: Draft, ...args: any[]) => unknown> = {
     if (action === "local-debug-start" || action === "local-debug-return") {
       const { name, original, repo } = given;
       if (typeof name !== "string" || !/^[a-z][a-z0-9-]{0,99}$/.test(name)) throw new InputError("仓库名称不正确");
-      const debug = current?.localDebug;
+      const debugs: Row[] = current?.localDebugs ?? (current?.localDebug ? [current.localDebug] : []);
+      const debug = debugs.find((item) => item.name === name);
       if (action === "local-debug-return") {
-        if (debug?.name !== name || debug.id !== given.handoff) throw new Conflict("本地调试状态已变化，请刷新");
-        put(draft, "config", key, { rule, subject, localDebug: null });
+        if (!debug || debug.id !== given.handoff) throw new Conflict("本地调试状态已变化，请刷新");
+        const remaining = debugs.filter((item) => item !== debug);
+        put(draft, "config", key, { rule, subject, localDebugs: remaining, localDebug: remaining[0] ?? null });
         return { ok: true };
       }
-      if (debug?.name === name) return { localDebug: debug };
-      if (debug || current?.closed || runs.some(({ state }) => state === "claimed" || state === "unknown"))
+      if (debug) return { localDebug: debug };
+      if (current?.closed || runs.some(({ state }) => state === "claimed" || state === "unknown"))
         throw new Conflict("请先结束当前执行或交接，再接手本地调试");
       if (
         typeof original !== "string" ||
@@ -1083,8 +1203,14 @@ const HANDLERS: Record<string, (draft: Draft, ...args: any[]) => unknown> = {
         repo.length > 4096
       )
         throw new InputError("找不到原项目当前分支");
+      if (debugs.some((item) => item.repo === repo)) throw new Conflict("原项目目录正在调试，请先交回");
       const localDebug = { id: draft.seq, name, original, repo };
-      put(draft, "config", key, { rule, subject, localDebug });
+      put(draft, "config", key, {
+        rule,
+        subject,
+        localDebugs: [...debugs, localDebug],
+        localDebug: debugs[0] ?? localDebug,
+      });
       return { localDebug };
     }
     if (action === "app-handoff") {
@@ -1097,13 +1223,7 @@ const HANDLERS: Record<string, (draft: Draft, ...args: any[]) => unknown> = {
       )
         throw new Conflict("请等当前轮次结束，再转 App 接手");
       const run = runs.find(({ id }) => id === given.run);
-      if (
-        !run?.session ||
-        !/^[a-zA-Z0-9-]+$/.test(run.session) ||
-        !/^[a-z][a-z0-9+.-]*:\/\/threads\/[a-zA-Z0-9-]+$/.test(run.link ?? "") ||
-        !run.link.endsWith(`/${run.session}`)
-      )
-        throw new InputError("请选择有桌面会话链接的轮次");
+      if (!run?.session || !isSessionLink(run.link)) throw new InputError("请选择有桌面会话链接的轮次");
       businessStage(draft, rule, subject, "coding");
       put(draft, "config", key, {
         rule,
@@ -1138,8 +1258,10 @@ const HANDLERS: Record<string, (draft: Draft, ...args: any[]) => unknown> = {
         });
         return { ok: true };
       }
-      const targetRule = ruleNamed(draft, rule);
       const run = draft.view.get("runs", handoff.run);
+      const targetRule = run
+        ? ruleNamed(draft, rule, run.pinned_agent ?? run.agent, run.pinned_cwd)
+        : ruleNamed(draft, rule);
       if (!targetRule?.parallel || !run) throw new Conflict("找不到接手轮次或当前规则已不支持按事项续办");
       const event = recordEvent(
         draft,
@@ -1156,7 +1278,15 @@ const HANDLERS: Record<string, (draft: Draft, ...args: any[]) => unknown> = {
       const compatible =
         run.agent === targetRule.to && run.rules_version === draft.view.get("config", "rules")?.version;
       if (!compatible || !run.session) throw new Conflict("原会话执行配置已变化，无法交回原会话");
-      const nextRun = enqueue(draft, targetRule, event, subject, run.session);
+      const nextRun = enqueue(
+        draft,
+        targetRule,
+        event,
+        subject,
+        run.session,
+        run.pinned_agent ?? null,
+        run.pinned_cwd ?? null,
+      );
       put(draft, "runs", nextRun, { pinned_session: run.session });
       put(draft, "config", key, {
         appHandoff: null,
@@ -1192,7 +1322,7 @@ const HANDLERS: Record<string, (draft: Draft, ...args: any[]) => unknown> = {
           source,
           run: latest.id,
           agent: latest.agent,
-          session: latest.session,
+          session: latest.session ?? latest.resume,
           grp: latest.grp,
           source_title: origin?.summary,
           source_link: origin?.link,
@@ -1299,14 +1429,20 @@ const HANDLERS: Record<string, (draft: Draft, ...args: any[]) => unknown> = {
     const detail = note?.trim();
     const run = draft.view.get("runs", id);
     if (!run) throw new NotFound("没有这一轮");
-    const rule = ruleNamed(draft, run.rule);
+    const rule = ruleNamed(draft, run.rule, run.pinned_agent ?? run.agent, run.pinned_cwd);
     const issue = draft.view.get("config", issueKey(run.rule, run.lane));
     const session = run.pinned_session ?? run.session;
+    const priorAgent = configuration(draft.view, run.rules_version)?.agents[run.agent];
+    const agent = rule && draft.rules.agents[rule.to];
     if (
       !rule?.parallel ||
       !run.lane ||
       !session ||
       rule.to !== run.agent ||
+      !priorAgent ||
+      priorAgent.use !== agent?.use ||
+      priorAgent.worker !== agent.worker ||
+      JSON.stringify(priorAgent.command) !== JSON.stringify(agent.command) ||
       issue?.closed ||
       issue?.appHandoff ||
       issue?.localDebug
@@ -1319,7 +1455,7 @@ const HANDLERS: Record<string, (draft: Draft, ...args: any[]) => unknown> = {
       if (same.some((other) => other.id > run.id && other.session)) throw new Conflict("已有更新的会话，请刷新后重试");
       const event = recordEvent(
         draft,
-        SCHEDULE,
+        sourceOf(draft.view, id) ?? SCHEDULE,
         {
           id: `session-retry:${draft.seq}`,
           type: "session.retry",
@@ -1329,7 +1465,7 @@ const HANDLERS: Record<string, (draft: Draft, ...args: any[]) => unknown> = {
         },
         [run.rule],
       );
-      const next = enqueue(draft, rule, event, run.lane, session);
+      const next = enqueue(draft, rule, event, run.lane, session, run.pinned_agent ?? null, run.pinned_cwd ?? null);
       put(draft, "runs", next, { pinned_session: session });
       return;
     }
@@ -1369,6 +1505,97 @@ const HANDLERS: Record<string, (draft: Draft, ...args: any[]) => unknown> = {
       });
     else if (run.state === "claimed") put(draft, "runs", id, { cancel_at: draft.at });
     else throw new InputError("这一轮已经结束了");
+  },
+  cancelTimer(draft, id) {
+    const timer = draft.view.get("timers", id);
+    if (!timer) throw new NotFound("没有这条定时复查");
+    if (timer.event_id !== null) throw new InputError("这条定时复查已经触发了");
+    set(draft, "timers", id, null);
+  },
+  createTimer(draft, given) {
+    if (!given || typeof given !== "object") throw new InputError("请填写定时复查参数");
+    const {
+      rule: rawRule = "",
+      subject = "",
+      at,
+      about,
+      agent: chosenAgent,
+      cwd: rawCwd = "",
+      related: rawRelated,
+      key: givenKey,
+    } = given as Record<string, unknown>;
+    if (typeof rawRule !== "string") throw new InputError("执行规则格式无效");
+    if (typeof subject !== "string" || subject.length > 500) throw new InputError("任务标识格式无效");
+    if (typeof rawCwd !== "string" || rawCwd.length > 500) throw new InputError("工作目录格式无效");
+    const related: { rule: string; subject: string; taskId?: string; title?: string; link?: string }[] = [];
+    if (rawRelated !== undefined && rawRelated !== null) {
+      if (!Array.isArray(rawRelated) || rawRelated.length > 20) throw new InputError("关联任务最多选 20 个");
+      for (const item of rawRelated) {
+        if (!item || typeof item !== "object") throw new InputError("关联任务格式无效");
+        const entry = item as Record<string, unknown>;
+        const rRule = typeof entry.rule === "string" ? entry.rule.trim().slice(0, 200) : "";
+        const rSubject = typeof entry.subject === "string" ? entry.subject.trim().slice(0, 500) : "";
+        if (!rRule || !rSubject) throw new InputError("关联任务缺少规则或标识");
+        const taskId =
+          typeof entry.taskId === "string" && entry.taskId.trim() ? entry.taskId.trim().slice(0, 40) : undefined;
+        const title =
+          typeof entry.title === "string" && entry.title.trim() ? entry.title.trim().slice(0, 300) : undefined;
+        const link = typeof entry.link === "string" && entry.link.trim() ? entry.link.trim().slice(0, 500) : undefined;
+        related.push({
+          rule: rRule,
+          subject: rSubject,
+          ...(taskId && { taskId }),
+          ...(title && { title }),
+          ...(link && { link }),
+        });
+      }
+    }
+    const atMs = typeof at === "string" ? Date.parse(at) : Number.NaN;
+    if (!Number.isFinite(atMs) || atMs <= draft.now - 60_000 || atMs > draft.now + 365 * 86_400_000) {
+      throw new InputError("请填写有效的触发时间（不能早于当前时间）");
+    }
+    const text = typeof about === "string" ? about.trim() : "";
+    if (!text || [...text].length > 2000) throw new InputError("请填写要检查的内容，最多 2000 字");
+    let agent: string | null = null;
+    if (chosenAgent !== undefined && chosenAgent !== null && chosenAgent !== "") {
+      if (typeof chosenAgent !== "string" || !draft.rules.agents[chosenAgent]) {
+        throw new InputError("所选 Agent 不存在");
+      }
+      agent = chosenAgent;
+    }
+    const trimmedRule = rawRule.trim();
+    const isFree =
+      !trimmedRule || (trimmedRule === FREE_TIMER_RULE && !draft.rules.rules.some((r) => r.name === FREE_TIMER_RULE));
+    if (isFree && !agent) throw new InputError("自由定时任务请选择执行 Agent");
+    const cwd = rawCwd.trim() || null;
+    const rule = isFree ? resolveRule(draft.rules, FREE_TIMER_RULE, agent, cwd) : ruleNamed(draft, trimmedRule);
+    if (!rule) throw new NotFound("没有这条规则");
+    const targetAgent = agent ?? rule.to;
+    const key =
+      typeof givenKey === "string" && /^[a-z0-9][a-z0-9._-]{0,63}$/i.test(givenKey) ? givenKey : `manual-${draft.seq}`;
+    const lane = isFree ? subject.trim() || `timer:${key}` : rule.parallel ? subject.trim() : "";
+    const source = !isFree && eventRule(rule) ? rule.when.source : SCHEDULE;
+    let session: string | null = null;
+    if (!isFree && lane) {
+      const [latest] = rows(draft.view, "runs", { rule: rule.name, lane, state: ["done", "nothing"] }, 1, true);
+      if (latest && latest.agent === targetAgent) session = latest.session ?? latest.resume ?? null;
+    }
+    const row = add(draft, "timers", {
+      rule: rule.name,
+      lane,
+      key,
+      source,
+      agent,
+      cwd,
+      related: related.length ? JSON.stringify(related) : null,
+      session,
+      about: text,
+      at: iso(atMs),
+      hops: 0,
+      event_id: null,
+      created_at: draft.at,
+    });
+    return { timer: row.id };
   },
   resolve(draft, id, reason, by) {
     const card = draft.view.get("cards", id);

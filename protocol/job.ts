@@ -25,8 +25,10 @@ export type Job = {
   session: string | null;
   askFirst: string[];
   context: {
+    investigationOnly?: true;
     approvedPlan?: string;
     approvedRepositories?: string[];
+    testCandidateRepositories?: string[];
     testDelivery?: TestDeliveryTarget[];
     testDeliveryExpired?: true;
     issueSubject?: string;
@@ -60,9 +62,33 @@ export type Job = {
       by: string | null;
       at: string;
     }[];
-    timers: { key: string; about: string; at: string }[];
-    waiting: { key: string; about: string; at: string }[];
+    timers: {
+      key: string;
+      about: string;
+      at: string;
+      related?: { rule: string; subject: string; taskId?: string; title?: string; link?: string }[];
+    }[];
+    waiting: {
+      key: string;
+      about: string;
+      at: string;
+      related?: { rule: string; subject: string; taskId?: string; title?: string; link?: string }[];
+    }[];
     open: { card: number; title: string; text: string; at: string; requiresApproval?: boolean }[];
     decided: { card: number; title: string; choice: string | null; at: string }[];
   };
 };
+export function isSessionLink(value: unknown): value is string {
+  if (typeof value !== "string" || !/^[a-z][a-z0-9+.-]*:\/\/[^\s]+$/i.test(value)) return false;
+  try {
+    const url = new URL(value);
+    return Boolean(
+      url.hostname &&
+      !url.username &&
+      !url.password &&
+      !["javascript:", "data:", "vbscript:", "file:", "blob:"].includes(url.protocol),
+    );
+  } catch {
+    return false;
+  }
+}

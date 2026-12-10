@@ -308,6 +308,7 @@ export async function handleGatewayIntake(
     return [
       "Issue 流程命令",
       "也可以直接说「帮我查一下 ADM-268 的进度」或「给 ADM-268 补充一条：说明」。",
+      "代码查询可以问「ADM-268 是怎么实现的」或「M+ 的快手数据怎么处理」。",
       "/提需求 指派给 姓名或UID：下一行填写需求，生成草稿",
       "/确认提需求 确认码：在原会话确认草稿并创建 Issue",
       "/补充内容 Issue编号 内容：把内容追加为 Issue 评论",
@@ -385,11 +386,15 @@ export async function handleGatewayIntake(
         (turn.channelType === 1 ||
           (url.origin === local.apiOrigin &&
             /^\/fleet\/[^/]+\/issues\/[A-Za-z][A-Za-z0-9_-]*-\d+\/?$/.test(url.pathname)));
+      const progressLine = result.progress
+        ? `进度：${result.progress.bar} ${result.progress.percent}%（${result.progress.step}/${result.progress.total} · ${result.progress.kindLabel}）`
+        : undefined;
       return [
         `${result.label}：${result.publicState}`,
+        ...(progressLine ? [progressLine] : []),
         ...(result.projects ?? []).map(
-          ({ rule, state, latestProgress }) =>
-            `${rule} · ${state}${latestProgress ? `（${latestProgress.replace(/\s+/g, " ")}）` : ""}`,
+          ({ rule, state, latestProgress, progress: projectProgress }) =>
+            `${rule} · ${state}${projectProgress ? ` · ${projectProgress.bar} ${projectProgress.percent}%（${projectProgress.step}/${projectProgress.total}）` : ""}${latestProgress ? `（${latestProgress.replace(/\s+/g, " ")}）` : ""}`,
         ),
         ...(result.latestProgress ? [`最新进展：${result.latestProgress.replace(/\s+/g, " ")}`] : []),
         ...steps,

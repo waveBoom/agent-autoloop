@@ -2,7 +2,8 @@
 // on disk, so a retry or an answer can go on in it, and the link opens it in the app.
 import { execFileSync } from "node:child_process";
 import { findProgram, tail, type Adapter } from "../../worker/agents.ts";
-import { codexHistory } from "./history.ts";
+import { codexHistory, codexModel } from "./history.ts";
+import { codexPresentation } from "./presentation.ts";
 
 const SANDBOX = { read: "read-only", edit: "workspace-write", full: "danger-full-access" };
 const READ_NETWORK = [
@@ -21,6 +22,8 @@ const IN_THE_APP = [
 
 export default {
   history: codexHistory,
+  planApproval: true,
+  presentation: codexPresentation,
   command: (turn) => [
     findProgram("codex", () => IN_THE_APP),
     "exec",
@@ -46,6 +49,7 @@ export default {
     const seen: {
       text?: string;
       session?: string;
+      model?: string;
       sessionUsage?: object;
       error?: string;
       finished?: boolean;
@@ -78,6 +82,8 @@ export default {
     if (!completed) delete reading.text;
     if (code !== null && !completed && !reading.error) reading.error = tail(stderr) || "Codex 没有完成并留下实际结果";
     if (completed && !reading.text?.trim()) reading.error = "Codex 没有完成并留下实际结果";
+    const model = reading.session ? codexModel(reading.session) : undefined;
+    if (model) reading.model = model;
     return reading;
   },
   link: (session) => `codex://threads/${session}`,

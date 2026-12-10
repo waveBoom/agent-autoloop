@@ -42,6 +42,7 @@ export type Result = {
   summary?: string;
   error?: string;
   session?: string;
+  model?: string;
   usage?: Usage;
   testBranchesPushed?: string[];
   testRepositoriesPushed?: string[];
@@ -184,6 +185,7 @@ export function parseResult(input: unknown): Result {
       "summary",
       "error",
       "session",
+      "model",
       "usage",
       "ask",
       "notice",
@@ -205,6 +207,9 @@ export function parseResult(input: unknown): Result {
   }
   if (!optional(result.summary, 500) || !optional(result.error, 500) || !optional(result.session, 500)) {
     throw new InputError("summary、error、session 最多 500 字");
+  }
+  if (!optional(result.model, 120)) {
+    throw new InputError("model 最多 120 字");
   }
   if (!validUsage(result.usage)) throw new InputError("usage 要是对象，里面要是有限的非负数字");
   if (

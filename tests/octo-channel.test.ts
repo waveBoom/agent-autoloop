@@ -1,7 +1,7 @@
 // Prevent false delivery receipts, duplicate messages on card updates, and misleading approval instructions.
 import assert from "node:assert/strict";
 import test from "node:test";
-import { deliver } from "../plugins/octo/channel.ts";
+import { deliver, withOctoTyping } from "../plugins/octo/channel.ts";
 import { approvalPayload, listenForApprovals, readClick } from "../plugins/octo/approval.ts";
 
 const settings = {
@@ -22,6 +22,64 @@ const card = {
   options: ["确认方案和范围", "退回修改"],
 };
 const signal = new AbortController().signal;
+
+test("native mobile cards keep decisions, origin metadata, and the instruction field visible and move reply hints to details", () => {
+  const richCard = {
+    ...card,
+    title: "ADM-292 · 确认提测",
+    text: "接口自测通过。确认后推送 develop。",
+    options: ["确认提测", "退回修改"],
+    testReview: true as const,
+    rule: "monitor-api 任务",
+    taskId: "T-114",
+    agentName: "Codex",
+    round: 3,
+    trigger: "Issue 评论",
+  };
+  const payload = approvalPayload(richCard);
+  const input = payload.card.body.find((item) => item.type === "Input.Text");
+  assert(input && "inlineAction" in input);
+  assert.deepEqual(input.inlineAction, {
+    type: "Action.Submit",
+    id: "autoloop-42-followup",
+    title: "发指令",
+    data: {},
+  });
+  assert.equal(input.placeholder, "给 Agent 发指令…");
+  const visible = JSON.stringify(
+    payload.card.body.filter((item) => !("isVisible" in item) || item.isVisible !== false),
+  );
+  assert.match(visible, /T-114 · monitor-api 任务 · Codex · 第 3 轮 · 触发：Issue 评论/);
+  assert.doesNotMatch(visible, /卡片 #42|\/回复卡/);
+  assert.match(payload.plain, /\/回复卡 42/);
+  assert.deepEqual(
+    payload.card.actions.map(({ title }) => title),
+    ["确认提测", "退回", "详情"],
+  );
+  const donePayload = approvalPayload({ ...richCard, state: "done", choice: 0 });
+  assert.match(donePayload.plain, /已确认提测/);
+  assert.match(JSON.stringify(donePayload.card.body), /T-114 · monitor-api 任务 · Codex · 第 3 轮 · 触发：Issue 评论/);
+});
+
+test("typing goes to the same Octo channel and stops when processing ends", async (t) => {
+  t.mock.timers.enable({ apis: ["setInterval"] });
+  const request = t.mock.method(globalThis, "fetch", async () => Response.json({}));
+  const pending = Promise.withResolvers<string>();
+  const result = withOctoTyping(settings, () => pending.promise);
+  assert.equal(request.mock.callCount(), 1);
+  const [url, init] = request.mock.calls[0].arguments as unknown as [string, RequestInit];
+  assert.equal(url, "https://octo.example/api/v1/bot/typing");
+  assert.equal(init.method, "POST");
+  assert.deepEqual(JSON.parse(String(init.body)), { channel_id: "group____thread", channel_type: 5 });
+  await new Promise<void>((done) => setImmediate(done));
+  t.mock.timers.tick(5000);
+  assert.equal(request.mock.callCount(), 2);
+  pending.resolve("reply");
+  assert.equal(await result, "reply");
+  t.mock.timers.tick(5000);
+  assert.equal(request.mock.callCount(), 2);
+  assert.equal(init.signal?.aborted, true);
+});
 
 test("approval clicks must match the configured human, conversation and exact message", () => {
   const payload = approvalPayload(card);
@@ -67,9 +125,14 @@ test("approval clicks must match the configured human, conversation and exact me
 test("the source Issue opens independently of approval and remains available after the decision", () => {
   const sourceLink = "https://example.invalid/issues/42";
   for (const state of ["open", "decided"]) {
-    const actions = approvalPayload({ ...card, sourceLink, state }).card.actions;
+    const { body, actions } = approvalPayload({ ...card, sourceLink, state }).card;
+    const details = body.find((item) => item.type === "Container");
+    const issueActions =
+      state === "open" && details && "items" in details
+        ? (details.items ?? []).flatMap((item) => ("actions" in item ? (item.actions ?? []) : []))
+        : actions;
     assert.deepEqual(
-      actions.find((item) => item.type === "Action.OpenUrl"),
+      issueActions.find((item) => item.type === "Action.OpenUrl"),
       {
         type: "Action.OpenUrl",
         title: "查看 Issue",
@@ -84,6 +147,16 @@ test("the source Issue opens independently of approval and remains available aft
     ),
     false,
   );
+});
+
+test("a closed approval card explains why the original buttons disappeared", () => {
+  const result = "收到新输入，开发方案已过期，请等候重新提交。";
+  const payload = approvalPayload({ ...card, state: "closed", result });
+  assert.ok(payload.plain.includes(result));
+  assert.ok(
+    payload.card.body.some((block) => "inlines" in block && block.inlines.some((line) => line.text === result)),
+  );
+  assert.ok(payload.card.actions.every((action) => action.type !== "Action.Submit"));
 });
 
 test("a valid click is acknowledged only after Hub accepts it, with exact Octo IDs", async (t) => {
@@ -216,6 +289,33 @@ test("Octo edits the original approval message to remove controls after a decisi
   request.mock.mockImplementation(async () => new Response('{"message_id":"111","card_seq":2}'));
   await assert.rejects(deliver({ ...card, version: 2, state: "decided", choice: 0, ref }, settings, signal));
   assert.match(approvalPayload({ ...card, state: "decided", choice: 1 }).plain, /已退回修改/);
+  assert.match(approvalPayload({ ...card, state: "decided", choice: null }).plain, /已追加指令继续对话/);
+  const input = approvalPayload(card).card.body.find((item) => item.type === "Input.Text");
+  assert(input && "inlineAction" in input && input.inlineAction);
+  assert.equal(input.inlineAction.title, "发指令");
+  assert.deepEqual(
+    readClick(
+      {
+        event_type: "card_action",
+        event_data: {
+          action_id: `autoloop-${card.id}-followup`,
+          message_id: "2119467995817316352",
+          channel_id: settings.channelId,
+          channel_type: settings.channelType,
+          operator_uid: "owner",
+          inputs: { "approval-note": "先补充核对边界情况" },
+        },
+      },
+      { ...settings, approver: "owner" },
+    ),
+    {
+      card: card.id,
+      followup: true,
+      ref: "2119467995817316352",
+      by: "owner",
+      text: "先补充核对边界情况",
+    },
+  );
 });
 
 test("an edit without a message ID is confirmed by reading back the persisted frame", async (t) => {
@@ -232,4 +332,21 @@ test("an edit without a message ID is confirmed by reading back the persisted fr
   });
   assert.equal(await deliver(updated, settings, signal), updated.ref);
   assert.equal(request.mock.callCount(), 2);
+});
+
+test("approval cards surface the rule and retain the full origin in details for split issues", () => {
+  const payload = approvalPayload(
+    {
+      ...card,
+      taskId: "T-114",
+      rule: "monitor-api 任务",
+      agentName: "Antigravity",
+      round: 2,
+      trigger: "Issue 评论",
+    },
+    true,
+  );
+  assert.match(payload.plain, /T-114 · monitor-api 任务 · Antigravity · 第 2 轮 · 触发：Issue 评论/);
+  const details = payload.card.body.find((block) => block.type === "Container");
+  assert.match(JSON.stringify(details), /T-114 · monitor-api 任务 · Antigravity · 第 2 轮 · 触发：Issue 评论/);
 });

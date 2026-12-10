@@ -19,10 +19,24 @@ export function routeCandidates(rules: Rules, title: string, alias?: string): st
 }
 
 const projectDeclarations = (detail: string) =>
-  [...detail.matchAll(/^[ \t]*项目[：:][ \t]*([^\r\n]+)$/gm)].map((match) => match[1].trim());
+  [
+    ...detail.matchAll(
+      /^[ \t]*(?:[-*+][ \t]+)?(?:\*\*)?(?:(?:所属|归属|涉及)?项目)(?:\*\*)?[：:](?:\*\*)?[ \t]*([^\r\n]+)$/gm,
+    ),
+  ].map((match) => match[1].trim());
 
 function namedProjects(rules: Rules, names: string[]) {
-  const unique = [...new Set(names.map((name) => name.trim().toLowerCase()))];
+  const unique = [
+    ...new Set(
+      names.map((name) =>
+        name
+          .trim()
+          .replace(/^`([^`]+)`$/, "$1")
+          .trim()
+          .toLowerCase(),
+      ),
+    ),
+  ];
   if (unique.length) {
     const matched = new Set<string>();
     for (const name of unique) {
@@ -51,23 +65,39 @@ export function issueRouteCandidates(rules: Rules, title: string, detail: string
 export function declaredIssueRoutes(rules: Rules, detail: string, labels: string[], title = "") {
   const services = labels.filter((label) => /^svc\//i.test(label)).map((label) => label.slice(4));
   const declarations = projectDeclarations(detail).flatMap((line) => line.split(/[、,，]/));
-  const byLabel = namedProjects(rules, services);
   const byBody = namedProjects(rules, declarations);
-  if ((services.length && !byLabel.length) || (declarations.length && !byBody.length)) return [];
-  if (
-    byLabel.length &&
-    byBody.length &&
-    (byLabel.length !== byBody.length || byLabel.some((rule) => !byBody.includes(rule)))
-  )
-    return [];
-  if (services.length || declarations.length) return byLabel.length ? byLabel : byBody;
-  return rules.rules
-    .filter(eventRule)
-    .filter((rule) =>
-      rule.aliases?.some((alias) => {
-        const escaped = alias.trim().replace(/[.*+?^\${}()|[\]\\]/g, "\\$&");
-        return escaped && new RegExp(`(?<![a-z0-9_-])${escaped}(?![a-z0-9_-])`, "i").test(title);
-      }),
-    )
-    .map((rule) => rule.name);
+  if (declarations.length) {
+    const knownLabels = new Set(services.flatMap((service) => namedProjects(rules, [service])));
+    return knownLabels.size && byBody.some((rule) => !knownLabels.has(rule)) ? [] : byBody;
+  }
+  if (services.length) return namedProjects(rules, services);
+  const eligible = rules.rules.filter(eventRule);
+  const aliasPattern = (alias: string) => alias.trim().replace(/[.*+?^\${}()|[\]\\]/g, "\\$&");
+  const titleMatches = eligible.filter((rule) =>
+    rule.aliases?.some((alias) => {
+      const escaped = aliasPattern(alias);
+      return escaped && new RegExp(`(?<![a-z0-9_-])${escaped}(?![a-z0-9_-])`, "i").test(title);
+    }),
+  );
+  if (titleMatches.length) return titleMatches.map((rule) => rule.name);
+
+  const mentions = eligible.filter((rule) =>
+    rule.aliases?.some((alias) => {
+      const escaped = aliasPattern(alias);
+      return escaped && new RegExp(`(?<![a-z0-9_-])${escaped}[ \\t]*项目`, "i").test(detail);
+    }),
+  );
+  if (mentions.length !== 1) return [];
+  const [project] = mentions;
+  const targeted = project.aliases?.some((alias) => {
+    const escaped = aliasPattern(alias);
+    return (
+      escaped &&
+      new RegExp(
+        `^[ \\t]*(?:(?:[-*+]|\\d+[.)、])[ \\t]+)?(?:需要[ \\t]*)?(?:修改|修复|调整|新增|排查|优化|更新)[ \\t]*(?:在[ \\t]*)?${escaped}[ \\t]*项目`,
+        "im",
+      ).test(detail)
+    );
+  });
+  return targeted ? [project.name] : [];
 }

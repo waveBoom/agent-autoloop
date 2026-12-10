@@ -52,11 +52,25 @@ async function collectFromChat(dir: string, turn: ChatTurn) {
 export async function octoCommand(args: string[]) {
   const [action, ...rest] = args;
   if (action === "notify" || action === "complete") {
-    const scoped = rest[0] === "--rule";
-    if (scoped && !rest[1]?.trim()) throw new Error("请指定规则名称");
-    console.log(
-      await octoIssueAction(action, scoped ? rest.slice(2) : rest, undefined, undefined, scoped ? rest[1] : undefined),
-    );
+    let rule: string | undefined;
+    let requester: string | undefined;
+    let force = false;
+    let index = 0;
+    while (index < rest.length) {
+      if (rest[index] === "--rule") {
+        if (!rest[index + 1]?.trim()) throw new Error("请指定规则名称");
+        rule = rest[index + 1];
+        index += 2;
+      } else if (action === "notify" && rest[index] === "--requester") {
+        if (!rest[index + 1]?.trim()) throw new Error("请指定需求方姓名或 UID");
+        requester = rest[index + 1].trim();
+        index += 2;
+      } else if (action === "notify" && rest[index] === "--force") {
+        force = true;
+        index += 1;
+      } else break;
+    }
+    console.log(await octoIssueAction(action, rest.slice(index), undefined, undefined, rule, requester, force));
     return;
   }
   if (action === "deliver") return (await import("./deliver-octo-branch.ts")).deliverOctoBranch(rest);

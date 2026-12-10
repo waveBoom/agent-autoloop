@@ -21,12 +21,13 @@ export async function replyToCard(turn: ChatTurn, botDir: string, hubDb: unknown
     return "此命令仅限指定审批人在审批群或子区使用。";
 
   const match = /^\/回复卡\s+([1-9]\d*)\s+([1-5])(?:\s+([\s\S]+))?$/.exec(turn.text.trim());
+  const followupMatch = /^\/回复卡\s+([1-9]\d*)\s+(?:追加|继续)\s+([\s\S]+)$/.exec(turn.text.trim());
   const issue = /^\/回复卡\s+([A-Za-z][A-Za-z0-9_-]*-\d+)$/.exec(turn.text.trim())?.[1];
-  const card = Number(match?.[1]);
-  const choice = Number(match?.[2]) - 1;
-  const text = match?.[3]?.trim();
-  if (!issue && (!match || !Number.isSafeInteger(card)))
-    return "用法：/回复卡 Issue编号 查看选项，或 /回复卡 卡号 选项序号 [补充说明] 提交。";
+  const card = Number(match?.[1] ?? followupMatch?.[1]);
+  const choice = match ? Number(match[2]) - 1 : undefined;
+  const text = (match?.[3] ?? followupMatch?.[2])?.trim();
+  if (!issue && ((!match && !followupMatch) || !Number.isSafeInteger(card)))
+    return "用法：/回复卡 Issue编号 查看选项，/回复卡 卡号 选项序号 [补充说明]，或 /回复卡 卡号 追加 <指令> 提交。";
   if (text && [...text].length > 1000) return "补充说明最多 1000 字。";
 
   try {

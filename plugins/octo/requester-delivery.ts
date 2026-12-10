@@ -4,6 +4,22 @@ import { readSettings, sendPayload } from "./channel.ts";
 import { isWorkspaceMember, resolveAssignee, type Settings } from "./intake-gateway.ts";
 import { issueUrl } from "./intake.ts";
 
+function richLine(line: string) {
+  const bar = /^(.*?)([█]+)([░]*)(.*)$/.exec(line);
+  if (!bar || bar[2].length + bar[3].length < 5) {
+    return { type: "RichTextBlock", inlines: [{ type: "TextRun", text: line }] };
+  }
+  const [, prefix, filled, empty, suffix] = bar;
+  const done = empty.length === 0;
+  const inlines = [
+    ...(prefix ? [{ type: "TextRun", text: prefix }] : []),
+    { type: "TextRun", text: filled, weight: "Bolder", color: done ? "good" : "accent" },
+    ...(empty ? [{ type: "TextRun", text: empty, isSubtle: true }] : []),
+    ...(suffix ? [{ type: "TextRun", text: suffix, weight: "Bolder", ...(done && { color: "good" }) }] : []),
+  ];
+  return { type: "RichTextBlock", inlines };
+}
+
 export function requesterCard(text: string) {
   const [heading, ...lines] = text.split("\n");
   const command = lines
@@ -18,10 +34,7 @@ export function requesterCard(text: string) {
   });
   const body = [
     { type: "RichTextBlock", inlines: [{ type: "TextRun", text: heading, weight: "Bolder", color: "accent" }] },
-    ...(command ? [...lines.slice(0, -1), help] : lines).filter(Boolean).map((line) => ({
-      type: "RichTextBlock",
-      inlines: [{ type: "TextRun", text: line }],
-    })),
+    ...(command ? [...lines.slice(0, -1), help] : lines).filter(Boolean).map(richLine),
   ];
   return {
     type: 17,

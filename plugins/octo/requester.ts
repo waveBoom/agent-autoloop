@@ -1,6 +1,6 @@
 import { createHash } from "node:crypto";
 import type { DatabaseSync, SQLInputValue } from "node:sqlite";
-import { issueProgress } from "../../kernel/issue-progress.ts";
+import { formatProgressBar, issueProgress, type StageProgress } from "../../kernel/issue-progress.ts";
 import { issueTitleLine, issueUrl } from "./intake.ts";
 
 export const stages = {
@@ -98,7 +98,13 @@ export function confirmedRequester(db: DatabaseSync, id: string) {
 export function declaredRequesterName(description: string) {
   const field =
     /^[ \t]*(?:(?:[-*+]|\d+[.)])[ \t]+)?(?:(?:提需人|需求方)|\*\*(?:提需人|需求方)\*\*)[ \t]*[：:][ \t]*([^\r\n]*)/gm;
+  const heading =
+    /^[ \t]*#{1,6}[ \t]*(?:提需人|需求方)[ \t]*\r?\n(?:[ \t]*\r?\n)*[ \t]*(?:(?:[-*+]|\d+[.)])[ \t]+)?([^\r\n#][^\r\n]*)/gm;
   const names = [...description.matchAll(field)].map((match) => match[1].split(/[ \t]+通知渠道[：:]/, 1)[0].trim());
+  for (const match of description.matchAll(heading)) {
+    const value = match[1].split(/[ \t]+通知渠道[：:]/, 1)[0].trim();
+    if (value && !/^(?:提需人|需求方|\*\*(?:提需人|需求方)\*\*)[ \t]*[：:]/.test(value)) names.push(value);
+  }
   if (!names.length) return;
   const unique = [...new Set(names)];
   return { name: unique.length === 1 && unique[0].length <= 100 ? unique[0] : "" };
@@ -153,6 +159,140 @@ export function businessClarificationNotice(
   return { sender, text, send: (deliver: () => Promise<string>) => deliverOnce(db, issue.id, key, deliver) };
 }
 
+function parseNoticeStage(
+  stage: string,
+): { kind: "test" | "conclusion"; cycle?: number; project?: string } | undefined {
+  const base = stage.replace(/:[a-f0-9]{64}$/, "");
+  if (base.startsWith("[")) {
+    try {
+      const parsed = JSON.parse(base);
+      const cycle = typeof parsed[1] === "number" && Number.isFinite(parsed[1]) ? parsed[1] : undefined;
+      if (Array.isArray(parsed) && parsed[0] === "test") {
+        return { kind: "test", cycle, project: typeof parsed[3] === "string" ? parsed[3] : undefined };
+      }
+      if (Array.isArray(parsed) && parsed[0] === "conclusion") {
+        return { kind: "conclusion", cycle, project: typeof parsed[2] === "string" ? parsed[2] : undefined };
+      }
+    } catch {}
+    return;
+  }
+  if (base.startsWith("test:")) {
+    const cycle = Number(base.slice("test:".length));
+    return { kind: "test", ...(Number.isFinite(cycle) && { cycle }) };
+  }
+  if (base.startsWith("conclusion:")) {
+    const cycle = Number(base.split(":")[1]);
+    return { kind: "conclusion", ...(Number.isFinite(cycle) && { cycle }) };
+  }
+}
+
+function priorNoticeCount(
+  db: DatabaseSync,
+  issueId: string,
+  kind: "test" | "conclusion",
+  project: string | undefined,
+  currentCycle: number,
+  currentKey: string,
+) {
+  if (!tableExists(db, "octo_requester_notice")) return 0;
+  const rows = db
+    .prepare("SELECT stage FROM octo_requester_notice WHERE issue=? AND ref IS NOT NULL AND stage!=?")
+    .all(issueId, currentKey) as { stage: string }[];
+  const cycles = new Set<number>();
+  for (const { stage } of rows) {
+    const parsed = parseNoticeStage(stage);
+    if (
+      parsed?.kind === kind &&
+      parsed.project === project &&
+      parsed.cycle !== undefined &&
+      parsed.cycle < currentCycle
+    ) {
+      cycles.add(parsed.cycle);
+    }
+  }
+  return cycles.size;
+}
+
+export function findCycleConclusionNotice(
+  db: DatabaseSync,
+  issueId: string,
+  cycle: number,
+  currentProject?: string,
+): { project?: string; ref: string } | undefined {
+  if (!tableExists(db, "octo_requester_notice")) return;
+  const rows = db
+    .prepare("SELECT stage, ref FROM octo_requester_notice WHERE issue=? AND ref IS NOT NULL")
+    .all(issueId) as { stage: string; ref: string }[];
+  for (const { stage, ref } of rows) {
+    const parsed = parseNoticeStage(stage);
+    if (parsed?.kind === "conclusion" && parsed.cycle === cycle && parsed.project !== currentProject) {
+      return { project: parsed.project, ref };
+    }
+  }
+}
+
+export function conclusionNotification(
+  db: DatabaseSync,
+  issue: {
+    id: string;
+    workspace: string;
+    label: string;
+    title?: string;
+    url?: string;
+    cycle: number;
+    project?: string;
+    requester?: string;
+    kind?: "conclusion" | "reply";
+  },
+  summary: string,
+) {
+  const requester = confirmedRequester(db, issue.id);
+  const sender =
+    issue.requester?.trim() ||
+    (declaredSender(db, issue.id, issue.workspace) ??
+      requester?.sender ??
+      observedSender(db, issue.workspace, issue.id));
+  if (typeof sender !== "string" || !sender) throw new Error("找不到已核验的需求方");
+  const details = summary.replace(/\s*\r?\n\s*/g, " ").trim();
+  const clipped = [...details].length > 120 ? `${[...details].slice(0, 100).join("")}…` : details;
+  const hash = createHash("sha256")
+    .update(details || "default")
+    .digest("hex");
+  const key = issue.project
+    ? JSON.stringify(["conclusion", issue.cycle, issue.project, hash])
+    : `conclusion:${issue.cycle}:${hash}`;
+  const round = priorNoticeCount(db, issue.id, "conclusion", issue.project, issue.cycle, key) + 1;
+  const followup = round >= 2;
+  const isReply = issue.kind === "reply";
+  const label = isReply ? (followup ? "本轮回复" : "回复摘要") : followup ? "本轮解决/答复" : "结论摘要";
+  const headingStatus = isReply
+    ? followup
+      ? `第 ${round} 轮回复`
+      : "已有新回复"
+    : followup
+      ? `第 ${round} 轮追问已有结论`
+      : "已有排查/确认结论";
+  const bodyLine = !clipped
+    ? isReply
+      ? followup
+        ? "本轮已有新回复，详情请查看原 Issue 评论。"
+        : "已有新回复，详情请查看原 Issue 评论。"
+      : followup
+        ? "本轮追问已有新结论，详细结论请查看原 Issue 评论。"
+        : "已有排查/确认结论，详细结论请查看原 Issue 评论。"
+    : clipped === details
+      ? `${label}：${clipped}（详情见原 Issue 评论）`
+      : `${label}：${clipped}（${isReply ? "详细内容" : "详细结论"}较长，请查看原 Issue 评论）`;
+  const url = issueUrl(issue.url) ?? requester?.url;
+  const text = [
+    `Issue ${issue.label} · ${issue.project ? `${issue.project} · ` : ""}${headingStatus}`,
+    ...issueTitleLine(issue.title || requester?.title),
+    bodyLine,
+    ...(url ? [url] : []),
+  ].join("\n");
+  return { sender, text, send: (deliver: () => Promise<string>) => deliverOnce(db, issue.id, key, deliver) };
+}
+
 export function milestoneNotification(
   db: DatabaseSync,
   issue: {
@@ -164,6 +304,8 @@ export function milestoneNotification(
     cycle: number;
     version?: string;
     project?: string;
+    changeSummary?: string;
+    requester?: string;
   },
   stage: "test" | "release",
   route: NoticeRoute,
@@ -172,7 +314,10 @@ export function milestoneNotification(
 ) {
   const requester = confirmedRequester(db, issue.id);
   const sender =
-    declaredSender(db, issue.id, issue.workspace) ?? requester?.sender ?? observedSender(db, issue.workspace, issue.id);
+    issue.requester?.trim() ||
+    (declaredSender(db, issue.id, issue.workspace) ??
+      requester?.sender ??
+      observedSender(db, issue.workspace, issue.id));
   if (typeof sender !== "string" || !sender) throw new Error("找不到已核验的需求方");
   const note = stage === "test" ? testNote?.trim().replace(/\s*\r?\n\s*/g, " ") : undefined;
   const deliveryKey = issue.project
@@ -185,10 +330,24 @@ export function milestoneNotification(
         .update(JSON.stringify([testAddress, note]))
         .digest("hex")
     : undefined;
+  const noticeKey = variant ? `${deliveryKey}:${variant}` : deliveryKey;
+  const round =
+    stage === "test" ? priorNoticeCount(db, issue.id, "test", issue.project, issue.cycle, noticeKey) + 1 : 1;
+  const followup = stage === "test" && round >= 2;
+  const rawChange = followup ? (issue.changeSummary?.replace(/\s*\r?\n\s*/g, " ").trim() ?? "") : "";
+  const clippedChange =
+    [...rawChange].length > 120 ? `${[...rawChange].slice(0, 100).join("")}…（详情见原 Issue 评论）` : rawChange;
+  const headingStage =
+    stage === "release" ? "需求已上线" : followup ? `第 ${round} 轮可测（问题已修复）` : "可以开始测试";
   const text = [
-    `Issue ${issue.label} · ${issue.project ? `${issue.project} · ` : ""}${stage === "test" ? "可以开始测试" : "需求已上线"}`,
+    `Issue ${issue.label} · ${issue.project ? `${issue.project} · ` : ""}${headingStage}`,
     ...issueTitleLine(issue.title || requester?.title),
-    stage === "test" ? "请验证需求。如有问题，请在原 Issue 评论反馈。" : "需求已上线，请查看原 Issue 了解交付内容。",
+    ...(clippedChange ? [`本轮修复/解决：${clippedChange}`] : []),
+    stage === "test"
+      ? followup
+        ? "请按最新反馈复测。如有其他问题，请在原 Issue 评论反馈。"
+        : "请验证需求。如有问题，请在原 Issue 评论反馈。"
+      : "需求已上线，请查看原 Issue 了解交付内容。",
     ...(stage === "test" && testAddress ? [`测试地址：${testAddress}`] : []),
     ...(note ? [`测试说明：${note}`] : []),
     ...(issue.url ? [issue.url] : []),
@@ -196,8 +355,7 @@ export function milestoneNotification(
   return {
     sender,
     text,
-    send: (deliver: () => Promise<string>) =>
-      deliverOnce(db, issue.id, variant ? `${deliveryKey}:${variant}` : deliveryKey, deliver),
+    send: (deliver: () => Promise<string>) => deliverOnce(db, issue.id, noticeKey, deliver),
   };
 }
 
@@ -257,8 +415,9 @@ export function requesterProgress(
       label: string;
       state: string;
       publicState: string;
+      progress?: StageProgress;
       latestProgress?: string;
-      projects?: { rule: string; state: string; latestProgress?: string }[];
+      projects?: { rule: string; state: string; latestProgress?: string; progress?: StageProgress | null }[];
       receivedAt?: string;
       url?: string;
       timeline?: { state: string; at: string | undefined }[];
@@ -322,7 +481,12 @@ export function requesterProgress(
     routed.length > 1
       ? routed.map((rule) => {
           const progress = issueProgress(read, subject, rule, true);
-          return { rule, state: progress.displayLabel, latestProgress: progress.latestProgress };
+          return {
+            rule,
+            state: progress.displayLabel,
+            latestProgress: progress.latestProgress,
+            progress: progress.progress,
+          };
         })
       : undefined;
   const {
@@ -331,7 +495,26 @@ export function requesterProgress(
     waiting,
     displayLabel: publicState,
     latestProgress,
+    progress: singleProgress,
   } = issueProgress(read, subject, routed.length === 1 ? routed[0] : undefined, Boolean(event));
+  const summaryProgress = (() => {
+    if (!projects?.length) return singleProgress;
+    const valid = projects
+      .map((item) => item.progress)
+      .filter((item): item is NonNullable<typeof item> => Boolean(item));
+    if (!valid.length) return singleProgress;
+    const avg = Math.round(valid.reduce((sum, item) => sum + item.percent, 0) / valid.length);
+    const total = valid.reduce((sum, item) => sum + item.total, 0);
+    const step = valid.reduce((sum, item) => sum + item.step, 0);
+    return {
+      kind: valid.every((item) => item.kind === "investigation") ? ("investigation" as const) : ("dev" as const),
+      kindLabel: valid.every((item) => item.kind === "investigation") ? ("排查" as const) : ("开发" as const),
+      step,
+      total,
+      percent: avg,
+      bar: formatProgressBar(avg),
+    };
+  })();
   const states: Record<string, string> = {
     queued: "排队中",
     claimed: "运行中",
@@ -407,6 +590,7 @@ export function requesterProgress(
     label,
     state,
     publicState: projects ? `${projects.length} 个项目` : publicState,
+    ...(summaryProgress && { progress: summaryProgress }),
     ...(projects ? { projects } : latestProgress && { latestProgress }),
     receivedAt: typeof event?.receivedAt === "string" ? event.receivedAt : undefined,
     url: issueUrl(issue.url) ?? issueUrl(event?.link),

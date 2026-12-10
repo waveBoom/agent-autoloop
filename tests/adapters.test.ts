@@ -296,3 +296,19 @@ test("a line of output that's JSON but no message is noise to every plugin", () 
     assert.doesNotThrow(() => adapter.read(noise, 0, ""));
   }
 });
+
+test("plugins extract the actual runtime model from native output or session history", async () => {
+  const agy = (await import("../plugins/antigravity/agent.ts")).default;
+  const agyInit = JSON.stringify({
+    event: "init",
+    conversation_id: "conv-1",
+    init: { model: "gemini-4-hydrogen-medium" },
+  });
+  assert.equal(agy.read(agyInit, null, "").model, "gemini-4-hydrogen-medium");
+
+  const claudeMsg = [
+    JSON.stringify({ type: "system", subtype: "init", session_id: "s1" }),
+    JSON.stringify({ type: "assistant", session_id: "s1", message: { model: "claude-opus-5-5", content: [] } }),
+  ].join("\n");
+  assert.equal(claude.read(claudeMsg, null, "").model, "claude-opus-5-5");
+});

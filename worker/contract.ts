@@ -61,6 +61,16 @@ export function promptFor(job: Job, contextFile: string, octoProfile?: string) {
         ]
       : []),
     ...(context.timers.length ? ["这一轮有到期的复查（timers）：读它的 about，到原处核实。"] : []),
+    ...(context.investigationOnly
+      ? [
+          "本事项停留在只读排查。交付排查结论时区分代码中已核实的行为、现场根因是否证实和可能影响。需要负责人核对时，只发排查结论卡，选项为「确认排查结论」「继续排查」。确认结论后不批准代码改动；若本轮已在 answers 中获得负责人确认排查结论，直接按已确认内容在原 Issue 发布评论并通知相关需求方，完成后结束本轮。只查代码时不要索要现场资料。收到明确修复请求后才提交开发方案。",
+        ]
+      : []),
+    ...(context.testCandidateRepositories?.length
+      ? [
+          "本轮只接续已经批准的本地自测。在原需求工作区复用已有提交；自测全部通过且无需再提问时，在回执填写 selfTestPassed: true。Worker 会核对并推送需求分支，生成提测确认卡。发现需要改代码时先提交方案。",
+        ]
+      : []),
     ...(rule.planApproval
       ? context.approvedPlan
         ? [
@@ -69,8 +79,9 @@ export function promptFor(job: Job, contextFile: string, octoProfile?: string) {
             "提测交付以 Git 推送成功为准。不要自行合并或推送测试分支，不要打开浏览器验证部署结果，也不要为部署结果或浏览器入口发确认卡。",
           ]
         : [
-            "本轮只读。先按项目规范判断是编码开发还是问题排查。禁止修改代码、创建分支或 worktree，以及使用工具产生其他写入。",
+            "本轮代码只读。先按项目规范判断是编码开发还是问题排查。禁止修改代码、创建分支或 worktree，也禁止未经确认对外写入；若本轮已在 answers 中获得负责人确认排查结论或同意对外同步，直接按已确认内容在原 Issue 发布评论并通知相关需求方，无需交回负责人手动发送。",
             "先读事件正文与补充资料，再按项目规则只读检查配置仓库的主分支基线和相关代码。问题排查先核实证据；只有确需改代码时才提交开发方案。",
+            "本轮新输入让旧方案过期时，按新增资料核对方案。若任务仍需开发且 open 中没有本任务待确认的方案，即使方案内容无需调整，也要重新提交，等待负责人确认。",
             "排查需要查日志时加载 es-log 技能，按服务与时间范围做只读查询并脱敏；查数据库时加载 monitor-db-readonly 技能，只用已配置的只读连接。缺环境或权限时说明缺口，不自行切换目标或写数据。",
             "需要开发或修复时，方案卡简要写明 Issue 编号和涉及仓库，按代码执行顺序说明从哪里进入、经过哪些关键判断、产生什么结果。只列主要改动点，写清在哪个环节改什么，以及会影响审批范围的边界。路径、行号、函数和测试方法清单留在任务记录里。验收写关键结果即可。缺关键资料时先说明缺口，不提交空泛方案。将待审批的范围写入 ask.text，" +
               `ask.key 填 ${PLAN_KEY}，ask.options 填 ${JSON.stringify(PLAN_OPTIONS)}，提交后结束本轮等待确认。`,
@@ -116,7 +127,7 @@ export function promptFor(job: Job, contextFile: string, octoProfile?: string) {
     "需要中台做事时，在最后一条消息的末尾附一个回执：" +
       "一个标记为 agent-autoloop 的代码块，里面是 JSON，用不到的字段不写；什么都不需要就不附。",
     "```agent-autoloop",
-    `{${context.approvedPlan ? '"selfTestPassed":true,\n ' : ""}"ask":[{"title":"一句话说要决定什么","text":"三行以内","options":["选项一","选项二"],"recommend":0,\
+    `{${context.approvedPlan || context.testCandidateRepositories?.length ? '"selfTestPassed":true,\n ' : ""}"ask":[{"title":"一句话说要决定什么","text":"三行以内","options":["选项一","选项二"],"recommend":0,\
 "about":"留给接着干的自己：背景，每个选项具体怎么做","key":"这件事的固定名字"}],
  "requesterClarification":"缺业务资料时，说明请需求方补什么",
  "notice":[{"title":"一句话","text":"非他亲自做不可的事：要他做什么"}],

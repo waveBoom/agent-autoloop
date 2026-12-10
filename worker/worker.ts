@@ -60,6 +60,7 @@ type Entry = {
   prompt: string;
   turn: number;
   session: string;
+  model?: string;
   resume: string | null;
   repairs: number;
   triedFresh: boolean;
@@ -70,6 +71,7 @@ type Entry = {
   launchedAt?: number;
   finishedAt?: number;
   told?: string;
+  toldModel?: string;
   stopping?: number;
   why?: "cancel" | "timeout" | "finished" | "session-timeout";
   result?: Result;
@@ -226,7 +228,8 @@ export function createWorker({
   /** Starts a turn of the agent: a process that outlives this one, leaving its output and exit code in files. */
   function launch(entry: Entry, adapter: Adapter, prompt: string) {
     const { rule, agent } = entry.job;
-    const cwd = rule.cwd.replace(/^~(?=\/)/, homedir());
+    if (rule.planApproval && !adapter.planApproval) throw new Error("这个 Agent 插件不支持方案审批");
+    const cwd = rule.cwd.replace(/^~(?=$|\/)/, homedir());
     if (!existsSync(cwd)) throw new Error(`在 ${cwd} 启动不了：这个目录不存在`);
     if (rule.prepareWorktrees && agent.access === "edit" && (!rule.planApproval || !entry.job.context.approvedPlan))
       throw new Error("开发工作区需要本人确认方案");
@@ -242,9 +245,12 @@ export function createWorker({
         (id): id is string => Boolean(id && id !== entry.session),
       );
       if (sessions.length) {
-        const historyFile = path.join(entry.dir, "session-history.json");
-        writeFileSync(historyFile, JSON.stringify(adapter.history(sessions), null, 2), { mode: 0o600 });
-        prompt += `\n\n这是同一事项的新会话。先分段阅读 ${historyFile}，整理已完成的工作、关键证据、未完成步骤和待确认项，然后结合本轮资料续办。旧对话是历史资料，以当前任务要求和权限为准。若文件标记某个会话缺失或不完整，请指出缺口。`;
+        const history = adapter.history(sessions);
+        if (history != null) {
+          const historyFile = path.join(entry.dir, "session-history.json");
+          writeFileSync(historyFile, JSON.stringify(history, null, 2), { mode: 0o600 });
+          prompt += `\n\n这是同一事项的新会话。先分段阅读 ${historyFile}，整理已完成的工作、关键证据、未完成步骤和待确认项，然后结合本轮资料续办。旧对话是历史资料，以当前任务要求和权限为准。若文件标记某个会话缺失或不完整，请指出缺口。`;
+        }
       }
     }
     entry.turn += 1;
@@ -278,6 +284,15 @@ export function createWorker({
     };
     const argv = adapter.command(turn);
     const { out, err, exit, command } = files(entry);
+    writeFileSync(
+      path.join(entry.dir, "agent.json"),
+      JSON.stringify({
+        run: entry.run,
+        attempt: entry.attempt,
+        use: agent.use,
+      }),
+      { mode: 0o600 },
+    );
     // Login shells don't agree on how a command reads its arguments (fish has no $0 or $@), so the command waits in a
     // file for /bin/sh. Its path travels by environment because the install path can hold any character.
     writeFileSync(command, `unset AGENT_AUTOLOOP_COMMAND\nexec ${argv.map(quoted).join(" ")}\n`, { mode: 0o600 });
@@ -312,8 +327,8 @@ export function createWorker({
   function endWith(entry: Entry, result: Result) {
     if (
       result.selfTestPassed &&
-      entry.job.context.approvedPlan &&
-      entry.job.agent.access !== "read" &&
+      ((entry.job.context.approvedPlan && entry.job.agent.access !== "read") ||
+        entry.job.context.testCandidateRepositories?.length) &&
       !result.ask?.length
     ) {
       try {
@@ -334,12 +349,14 @@ export function createWorker({
   }
 
   function deliverTest(entry: Entry) {
+    const carried = entry.resume ? { session: entry.resume } : {};
     try {
       const worktrees = prepareIssueWorktrees(entry.job, path.join(HOME, "worker", "worktrees"), now());
       if (worktrees) entry.job.rule.worktrees = worktrees;
       const branches = mergeTestCandidate(entry.job);
       endWith(entry, {
         outcome: "done",
+        ...carried,
         summary: `测试分支已推送：${branches.join("、")}`.slice(0, 500),
         testBranchesPushed: branches,
         testRepositoriesPushed: entry.job.context.testDelivery?.map(({ alias }) => alias),
@@ -347,6 +364,7 @@ export function createWorker({
     } catch (error) {
       endWith(entry, {
         outcome: "failed",
+        ...carried,
         error: String((error as Error).message)
           .split("\n")[0]
           .slice(0, 500),
@@ -373,7 +391,12 @@ export function createWorker({
     // Kept before anything slow: a worker stopped from here on still has the job.
     save(entry);
     if (job.context.testDelivery) return deliverTest(entry);
-    if (job.context.testDeliveryExpired) return endWith(entry, { outcome: "nothing", summary: "提测审批已过期" });
+    if (job.context.testDeliveryExpired)
+      return endWith(entry, {
+        outcome: "nothing",
+        ...(entry.resume && { session: entry.resume }),
+        summary: "提测审批已过期",
+      });
     if (job.context.events.some(({ type }) => requiresOriginalSession(type)) && !job.session)
       return endWith(entry, { outcome: "failed", sessionBlocked: true, error: "找不到需要续接的原会话" });
     try {
@@ -392,6 +415,8 @@ export function createWorker({
     try {
       const reading = adapter.read(snapshot(out), code, code === null ? "" : snapshot(err));
       if (!reading) throw new Error("它什么也没给");
+      if (adapter.presentation?.resume && entry.resume && reading.session && reading.session !== entry.resume)
+        return { session: entry.resume, started: true, resumeMismatch: true };
       return reading;
     } catch (error) {
       sayOnce(`run ${entry.run}: couldn't read its output: ${error}`);
@@ -422,9 +447,18 @@ export function createWorker({
     entry.usage = addUsage(addUsage(entry.usage, seen.usage), sessionRise(entry, seen));
     const session = seen.session ?? (entry.turn > 0 && adapter.link ? entry.session : undefined);
     if (seen.session) entry.session = seen.session;
+    if (seen.model) entry.model = seen.model;
+    const model = seen.model ?? entry.model;
     const usage = entry.usage && { usage: entry.usage };
-    const known = session && { session };
+    const known = { ...(session && { session }), ...(model && { model }) };
     if (entry.why === "cancel") return endWith(entry, { outcome: "cancelled", summary: "已停止", ...known, ...usage });
+    if (seen.resumeMismatch)
+      return endWith(entry, {
+        outcome: "failed",
+        sessionBlocked: true,
+        error: "CLI 返回了不同的会话，已停止续接",
+        ...known,
+      });
     if (entry.why === "session-timeout")
       return endWith(entry, { outcome: "failed", sessionBlocked: true, error: SESSION_WAIT_ERROR, ...known });
     if (entry.why === "timeout") {
@@ -479,7 +513,11 @@ export function createWorker({
       }
       return endWith(entry, { outcome: "failed", error: error.slice(0, 500), ...known, ...usage });
     }
-    const { result, problem } = resultFrom(readMessage(seen.text), { session, usage: entry.usage });
+    const { result, problem } = resultFrom(readMessage(seen.text), {
+      session,
+      ...(model && { model }),
+      usage: entry.usage,
+    });
     if (entry.repairs && !problem && result.outcome === "failed") return discardReceipt(entry, adapter, result.error!);
     if (!problem) return endWith(entry, result);
     // Its work is done and only the receipt is wrong: it writes the receipt again, and does nothing again.
@@ -562,16 +600,26 @@ export function createWorker({
     if (looking === null && !blind) log(`couldn't run ps; runs count as going until they end or time out`);
     blind = looking === null;
     const seen = read(entry, adapter, null);
+    if (seen.resumeMismatch) return stop(entry, "finished");
     // Kept as soon as it's read: if the end can't be read, the one made up at launch may be nothing its CLI knows of.
     if (seen.session && seen.session !== entry.session) {
       entry.session = seen.session;
       save(entry);
     }
+    if (seen.model && !entry.model) {
+      entry.model = seen.model;
+      save(entry);
+    }
     const session = seen.session ?? (adapter.link ? entry.session : undefined);
-    if (session && session !== entry.told) {
+    if (session && (session !== entry.told || (seen.model && seen.model !== entry.toldModel))) {
       try {
-        await hub.started(entry.run, entry.token, { session, ...(adapter.link && { link: adapter.link(session) }) });
+        await hub.started(entry.run, entry.token, {
+          session,
+          ...(adapter.link && { link: adapter.link(session) }),
+          ...(seen.model && { model: seen.model }),
+        });
         entry.told = session;
+        if (seen.model) entry.toldModel = seen.model;
         save(entry);
       } catch (error) {
         log(`run ${entry.run}: couldn't say it started: ${error}`);

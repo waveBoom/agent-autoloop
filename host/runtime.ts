@@ -213,10 +213,18 @@ export function cardByToken(token: string) {
 }
 
 export const view = (card: Row, ref: string | null = null, links = false) =>
-  query.cardView(card, environment, ref, links);
+  query.cardView(card, environment, ref, links, getView());
 export const unrouted = (limit = 20) => query.unrouted(getView(), limit);
-export const stateOf = (now = Date.now(), before?: number) =>
-  state(now, before, query.configuration(getView()), { all, view, unrouted });
+export const stateOf = (now = Date.now(), before?: number) => {
+  const current = getView();
+  return state(now, before, query.configuration(current), {
+    all,
+    view,
+    unrouted,
+    agentUse: (run) => query.runAgent(current, run).use,
+    agentModel: (run) => query.runAgent(current, run).model,
+  });
+};
 
 export type KeyKind = "source" | "worker" | "channel" | "owner";
 export const keepKeyHash = (kind: KeyKind, name: string, hash: string, now = Date.now()) =>

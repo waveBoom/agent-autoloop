@@ -1,7 +1,7 @@
 import { randomUUID } from "node:crypto";
 import { existsSync, readFileSync } from "node:fs";
 import { dirname, isAbsolute, join } from "node:path";
-import { approvalPayload, approvalSourceLink, listenForApprovals } from "./approval.ts";
+import { approvalPayload, approvalSourceLink, cardOriginLine, listenForApprovals } from "./approval.ts";
 import { canReadGroupProgress, handleGatewayIntake } from "./intake-gateway.ts";
 import { requesterCard } from "./requester-delivery.ts";
 
@@ -15,16 +15,23 @@ type Card = {
   text: string;
   options: string[];
   planApproval?: true;
+  testReview?: true;
   choice?: number | null;
   sourceLink?: string;
   sourceTitle?: string;
+  rule?: string | null;
+  agent?: string | null;
+  agentName?: string;
+  taskId?: string;
+  round?: number;
+  trigger?: string;
 };
 type Context = {
   hub: {
     nextCard(wait: number): Promise<{ card: Card | null }>;
     delivered(card: number, version: number, ref: string): Promise<unknown>;
     failed(card: number, version: number, error: string): Promise<unknown>;
-    answer(card: number, body: { choice: number; ref: string; by: string; text?: string }): Promise<unknown>;
+    answer(card: number, body: { choice?: number; ref: string; by: string; text?: string }): Promise<unknown>;
   };
   options: Record<string, unknown>;
   log: (line: string) => void;
@@ -73,7 +80,8 @@ function displayCard(card: Card, answerCommand: string, issue?: string) {
   const waiting = card.kind === "ask" && card.state === "open";
   const status = waiting ? (card.planApproval ? "待确认方案" : "待补资料或回复") : "进展通知";
   const heading = issue ? `${issue} · ${status}` : status;
-  const lines = [heading, card.title, card.text];
+  const origin = cardOriginLine(card);
+  const lines = [heading, origin, card.title, card.text];
   if (waiting && issue && !card.planApproval) lines.push(`如需补充资料，请在原 Issue ${issue} 留评论。`);
   if (waiting) lines.push("需要直接回答此卡时，可复制对应命令到 Hub 所在机器执行。");
   if (card.kind === "notice" && !/^下一步[：:]/m.test(card.text)) {
@@ -117,7 +125,7 @@ export async function deliver(card: Card, settings: ReturnType<typeof readSettin
     return card.ref;
   }
   if (settings.approver && card.kind === "ask" && card.state === "open") {
-    const ref = await sendPayload(settings, approvalPayload(labelled, !card.planApproval), signal);
+    const ref = await sendPayload(settings, approvalPayload(labelled, !card.planApproval && !card.testReview), signal);
     return `native:${ref}`;
   }
   return sendPayload(settings, displayCard(card, settings.answerCommand, issue), signal);
@@ -131,7 +139,25 @@ export async function sendText(
   return sendPayload(settings, { type: 1, content }, signal);
 }
 
-type Route = { endpoint: string; token: string; channelId: string; channelType: number };
+export type Route = { endpoint: string; token: string; channelId: string; channelType: number };
+
+export async function withOctoTyping<T>(settings: Route, work: () => Promise<T>) {
+  const controller = new AbortController();
+  const ping = () =>
+    postMessage(settings, "typing", {}, AbortSignal.any([controller.signal, AbortSignal.timeout(4000)])).catch(
+      () => {},
+    );
+  void ping();
+  const timer = setInterval(() => {
+    void ping();
+  }, 5000);
+  try {
+    return await work();
+  } finally {
+    clearInterval(timer);
+    controller.abort();
+  }
+}
 
 export async function sendPayload(settings: Route, payload: object, signal: AbortSignal) {
   const receipt = await postMessage(settings, "sendMessage", { payload, client_msg_no: randomUUID() }, signal);
@@ -142,7 +168,7 @@ export async function sendPayload(settings: Route, payload: object, signal: Abor
 }
 
 async function editApproval(settings: Route, card: Card, messageId: string, signal: AbortSignal) {
-  const frame = { ...approvalPayload(card, !card.planApproval), card_seq: card.version };
+  const frame = { ...approvalPayload(card, !card.planApproval && !card.testReview), card_seq: card.version };
   const content_edit = JSON.stringify(frame);
   const receipt = await postMessage(settings, "message/edit", { message_id: messageId, content_edit }, signal);
   if (receipt.messageId === undefined) {
@@ -194,7 +220,12 @@ async function verifyApprovalEdit(
   }
 }
 
-async function postMessage(settings: Route, path: "sendMessage" | "message/edit", body: object, signal: AbortSignal) {
+async function postMessage(
+  settings: Route,
+  path: "sendMessage" | "message/edit" | "typing",
+  body: object,
+  signal: AbortSignal,
+) {
   const action = path === "sendMessage" ? "发送" : "更新";
   let response: Response;
   try {
@@ -217,6 +248,10 @@ async function postMessage(settings: Route, path: "sendMessage" | "message/edit"
     // Retrying after a lost acknowledgement can hit the same stored sequence.
     if (path === "message/edit" && response.status === 409) return {};
     throw new Error(`Octo ${action}失败（HTTP ${response.status}）`);
+  }
+  if (path === "typing") {
+    await response.body?.cancel().catch(() => {});
+    return {};
   }
   try {
     // Parse int64 message IDs before JavaScript can round them.
@@ -304,12 +339,22 @@ export default async function octo(context: Context) {
       deliverCards({ ...context, signal }, settings),
       listenForApprovals(
         { ...settings, approver: settings.approver },
-        async ({ card, ref, ...body }) => {
+        async ({ card, ref, followup, ...body }) => {
+          if (followup && !body.text) {
+            await sendText(settings, `卡片 #${card}：请先填写要给 Agent 的指令，再点「发指令」。`, signal).catch(
+              () => {},
+            );
+            return true;
+          }
           try {
             await context.hub.answer(card, { ...body, ref: `native:${ref}` });
             return true;
           } catch (error) {
             const status = (error as { status?: number }).status;
+            if (status === 400 && (error as Error).message === "退回时请填写修改意见") {
+              await sendText(settings, `卡片 #${card}：请在输入框填写退回原因，再点「退回」。`, signal).catch(() => {});
+              return true;
+            }
             if (status === 409) {
               context.log(`卡片 #${card} 的方案已过期。`);
               return true;

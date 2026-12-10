@@ -35,6 +35,25 @@ test("an explicit project alias in the title routes without treating API in the 
   assert.deepEqual(declaredIssueRoutes(rules, "", ["svc/tvm"], "ADM 导出调整"), ["tvm"]);
 });
 
+test("a Markdown project declaration narrows related service labels and still rejects conflicts", () => {
+  assert.deepEqual(declaredIssueRoutes(rules, "- **所属项目**：adm", ["svc/adm", "svc/tvm"]), ["adm"]);
+  assert.deepEqual(declaredIssueRoutes(rules, "- **所属项目：** adm", []), ["adm"]);
+  assert.deepEqual(declaredIssueRoutes(rules, "- **所属项目**：adm", ["svc/tvm"]), []);
+  assert.deepEqual(declaredIssueRoutes(rules, "", ["svc/adm", "svc/tvm"]), ["adm", "tvm"]);
+});
+
+test("an explicitly named project in prose routes when the title and labels do not declare a project", () => {
+  assert.deepEqual(declaredIssueRoutes(rules, "修改 ADM 项目的导出逻辑", [], "导出调整"), ["adm"]);
+  assert.deepEqual(declaredIssueRoutes(rules, "ADM 项目和 TVM 项目都提到过", [], "导出调整"), []);
+  assert.deepEqual(declaredIssueRoutes(rules, "参考 TVM 实现", [], "导出调整"), []);
+});
+
+test("a valid project field survives an unrecognized service label but not a known conflict", () => {
+  assert.deepEqual(declaredIssueRoutes(rules, "归属项目：`adm`", ["svc/adm", "svc/legacy"]), ["adm"]);
+  assert.deepEqual(declaredIssueRoutes(rules, "归属项目：`adm`", ["svc/tvm", "svc/legacy"]), []);
+  assert.deepEqual(declaredIssueRoutes(rules, "", ["svc/adm", "svc/legacy"]), []);
+});
+
 test("a manual trigger wakes the watcher during its delay and is not lost during a poll", async (t) => {
   const fixture = mkdtempSync(join(tmpdir(), "octo-trigger-"));
   t.after(() => rmSync(fixture, { recursive: true, force: true }));

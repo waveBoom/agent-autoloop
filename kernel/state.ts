@@ -39,6 +39,8 @@ type Reads = {
   all: <T>(sql: string, params?: SQLInputValue[]) => T[];
   view: (card: Row) => ReturnType<typeof cardView>;
   unrouted: () => Row[];
+  agentUse?: (run: Row) => string | null;
+  agentModel?: (run: Row) => string | null;
 };
 
 const sum = (counted: Row[], field: string): number => counted.reduce((total, row) => total + row[field], 0);
@@ -62,7 +64,12 @@ function tally(counted: Row[]) {
   };
 }
 
-export function stateOf(now: number, before: number | undefined, rules: Rules, { all, view, unrouted }: Reads) {
+export function stateOf(
+  now: number,
+  before: number | undefined,
+  rules: Rules,
+  { all, view, unrouted, agentUse, agentModel }: Reads,
+) {
   const seen = new Map(
     all<Row>("SELECT kind, name, seen_at FROM seen").map((row) => [`${row.kind}:${row.name}`, row.seen_at as string]),
   );
@@ -90,7 +97,10 @@ export function stateOf(now: number, before: number | undefined, rules: Rules, {
           return { ...disposition, localRecords: localRecordsOf(disposition) };
         },
       );
-  const issueStatuses: Record<string, { status: string; label: string }> = {};
+  const issueStatuses: Record<
+    string,
+    { status: string; label: string; progress?: ReturnType<typeof issueProgress>["progress"]; cycleConfirmed?: boolean }
+  > = {};
   for (const { rule, lane } of [
     ...visible,
     ...openCards,
@@ -99,8 +109,8 @@ export function stateOf(now: number, before: number | undefined, rules: Rules, {
     if (!rule || !lane) continue;
     const key = JSON.stringify([rule, lane]);
     if (Object.hasOwn(issueStatuses, key)) continue;
-    const { status, label } = issueProgress(all, lane, rule);
-    issueStatuses[key] = { status, label };
+    const { status, displayLabel: label, progress, cycleConfirmed } = issueProgress(all, lane, rule);
+    issueStatuses[key] = { status, label, ...(progress && { progress }), ...(cycleConfirmed && { cycleConfirmed }) };
   }
   const firstRuns = new Map<string, number | undefined>();
   const taskId = (rule: string, lane: string, runId?: number | null, cardId?: number) => {
@@ -176,6 +186,10 @@ export function stateOf(now: number, before: number | undefined, rules: Rules, {
       rule: run.rule,
       subject: run.lane,
       agent: run.agent,
+      agentUse: agentUse ? agentUse(run) : (rules.agents[run.agent]?.use ?? null),
+      agentModel:
+        (run.model as string | null | undefined) ??
+        (agentModel ? agentModel(run) : (rules.agents[run.agent]?.model ?? null)),
       state: run.state,
       sessionBlocked: Boolean(run.session_blocked),
       attempts: run.attempts,
@@ -193,6 +207,35 @@ export function stateOf(now: number, before: number | undefined, rules: Rules, {
     })),
     hasMore,
     nextBefore: hasMore ? page[PAGE - 1].id : null,
+    timers: all<Row>(
+      "SELECT id, rule, lane, key, agent, cwd, related, at, about, created_at FROM timers WHERE event_id IS NULL ORDER BY at ASC, id ASC",
+    ).map((timer) => ({
+      id: timer.id as number,
+      rule: timer.rule as string,
+      subject: timer.lane as string,
+      key: timer.key as string,
+      agent: (timer.agent as string | null) ?? rules.rules.find((item) => item.name === timer.rule)?.to ?? null,
+      cwd: (timer.cwd as string | null) ?? null,
+      related: timer.related ? JSON.parse(timer.related as string) : [],
+      at: timer.at as string,
+      about: (timer.about as string) ?? "",
+      createdAt: timer.created_at as string,
+    })),
+    recentTimers: all<Row>(
+      "SELECT id, rule, lane, key, agent, cwd, related, at, about, created_at, event_id FROM timers WHERE event_id IS NOT NULL ORDER BY at DESC, id DESC LIMIT 30",
+    ).map((timer) => ({
+      id: timer.id as number,
+      rule: timer.rule as string,
+      subject: timer.lane as string,
+      key: timer.key as string,
+      agent: (timer.agent as string | null) ?? rules.rules.find((item) => item.name === timer.rule)?.to ?? null,
+      cwd: (timer.cwd as string | null) ?? null,
+      related: timer.related ? JSON.parse(timer.related as string) : [],
+      at: timer.at as string,
+      about: (timer.about as string) ?? "",
+      createdAt: timer.created_at as string,
+      eventId: timer.event_id as number,
+    })),
     unrouted: unrouted(),
   };
 }

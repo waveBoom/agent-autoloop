@@ -35,7 +35,7 @@ export function hubClient(url: string, key: string) {
       const query = { claim, wait: String(wait), running: running.join(","), capacity: capacity ? "1" : "0" };
       return call("GET", `/v1/work?${new URLSearchParams(query)}`, { timeout: wait + 30 });
     },
-    started: (run: number, token: string, body: { session?: string; link?: string }) =>
+    started: (run: number, token: string, body: { session?: string; link?: string; model?: string }) =>
       call("POST", `/v1/runs/${run}/started`, { token, body }),
     result: (run: number, token: string, body: unknown) => call("POST", `/v1/runs/${run}/result`, { token, body }),
     // The channel's door.
@@ -74,6 +74,16 @@ export function hubClient(url: string, key: string) {
       receipt?: string;
       expectedStageAt?: string | null;
     }) => call("POST", "/v1/issues/disposition", { body }),
+    createTimer: (body: {
+      at: string;
+      about: string;
+      rule?: string;
+      subject?: string;
+      agent?: string;
+      cwd?: string;
+      related?: { rule: string; subject: string; taskId?: string; title?: string; link?: string }[];
+    }) => call("POST", "/v1/timers", { body }),
+    cancelTimer: (id: number) => call("POST", `/v1/timers/${id}/cancel`),
   };
 }
 export type Hub = ReturnType<typeof hubClient>;

@@ -49,7 +49,7 @@ export function publishTestCandidate(job: Job, git = readGit): TestDeliveryTarge
   const profile = testProfile(job.rule);
   if (!profile || !job.rule.worktrees) return [];
   checkWorktrees(job.rule, git);
-  const targets = (job.context.approvedRepositories ?? []).flatMap((alias) => {
+  const targets = (job.context.approvedRepositories ?? job.context.testCandidateRepositories ?? []).flatMap((alias) => {
     const binding = job.rule.worktrees?.[alias];
     if (!binding) throw new Error(`找不到获批仓库的任务工作区：${alias}`);
     if (git(binding.path, ["status", "--porcelain"]).trim()) throw new Error(`请先提交自测后的改动：${alias}`);

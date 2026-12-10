@@ -585,6 +585,7 @@
             },
             "approvedPlan": { "type": "string" },
             "approvedRepositories": { "type": "array", "items": { "type": "string" } },
+            "testCandidateRepositories": { "type": "array", "items": { "type": "string" } },
             "issueSubject": { "type": "string" },
             "waiting": {
               "type": "array",

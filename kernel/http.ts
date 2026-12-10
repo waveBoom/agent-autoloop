@@ -3,7 +3,7 @@ import { cardPage, PAGE_HEADERS, wordsPage } from "./card-page.ts";
 import { whose, type Environment } from "./credentials.ts";
 import { AuthError, Conflict, InputError, NotFound } from "./errors.ts";
 import type { Row, View } from "./evolve.ts";
-import { agentsOf, cancels, cardHistory, cardView, configuration } from "./query.ts";
+import { agentsOf, cancels, cardHistory, cardView, configuration, runAgent } from "./query.ts";
 
 export type Services = {
   now(): number;
@@ -273,13 +273,24 @@ async function route(call: Call): Promise<Response> {
     return json(act(call, "issueDisposition", await readJson(request)));
   }
   if (method === "GET" && path === "/v1/work") return work(call);
-  const [, runPart, action] = /^\/v1\/runs\/([1-9][0-9]*)\/(started|result|cancel|retry|why)$/.exec(path) ?? [];
+  const [, runPart, action] =
+    /^\/v1\/runs\/([1-9][0-9]*)\/(started|result|cancel|retry|why|agent|test-review)$/.exec(path) ?? [];
   const runId = Number(runPart);
+  if (method === "GET" && action === "agent") {
+    requireKey(call, "owner");
+    const run = call.view.get("runs", runId);
+    if (!run) throw new NotFound("没有这一轮");
+    return json(runAgent(call.view, run));
+  }
   if (method === "GET" && action === "why") {
     requireKey(call, "owner");
     return json(services.why(runId));
   }
   if (method === "POST" && action === "cancel") return ownerAct(call, "cancel", runId);
+  if (method === "POST" && action === "test-review") {
+    requireKey(call, "owner");
+    return json(act(call, "requestTestReview", runId, await readJson(request)));
+  }
   if (method === "POST" && action === "retry") {
     requireKey(call, "owner");
     act(call, "retrySession", runId, await readJson(request));
@@ -304,6 +315,12 @@ async function route(call: Call): Promise<Response> {
   if (method === "GET" && path === "/v1/cards/next") return nextCard(call);
   const card = /^\/v1\/cards\/([1-9][0-9]*)\/(delivered|failed|answer|resolve)$/.exec(path);
   if (method === "POST" && card) return cardAction(call, Number(card[1]), card[2]);
+  if (method === "POST" && path === "/v1/timers") {
+    requireKey(call, "owner");
+    return json(act(call, "createTimer", await readJson(request)));
+  }
+  const timer = /^\/v1\/timers\/([1-9][0-9]*)\/cancel$/.exec(path);
+  if (method === "POST" && timer) return ownerAct(call, "cancelTimer", Number(timer[1]));
   if (method === "GET" && path === "/v1/state") return state(call);
   if (method === "GET" && path === "/v1/cards/history") return history(call);
   if (method === "GET" && path === "/v1/stream") return stream(call);

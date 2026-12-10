@@ -5,6 +5,8 @@ import test from "node:test";
 import {
   businessClarificationNotice,
   clarificationNotification,
+  conclusionNotification,
+  findCycleConclusionNotice,
   milestoneNotification,
   notification,
   rememberObservedRequester,
@@ -44,6 +46,9 @@ test("a declared requester overrides an already recorded creator for notificatio
   const route = { intakeChannel: "intake", requesterChannel: "notify" };
   assert.equal(declaredRequesterName("正文\n提需人：王浩阳 通知渠道：群:example")?.name, "王浩阳");
   assert.equal(declaredRequesterName("## 提需人\n- 提需人：王浩阳\n- 通知渠道：群:example")?.name, "王浩阳");
+  assert.equal(declaredRequesterName("## 提需人\n关甜甜\n\n## 通知渠道\n群:123")?.name, "关甜甜");
+  assert.equal(declaredRequesterName("### 需求方\n\n- 关甜甜")?.name, "关甜甜");
+  assert.equal(declaredRequesterName("## 提需人\n## 通知渠道"), undefined);
   assert.equal(declaredRequesterName("1. **提需人**：王浩阳")?.name, "王浩阳");
   assert.equal(declaredRequesterName("- 提需人：王浩阳\n* 提需人：另一人")?.name, "");
   rememberObservedRequester(db, { workspace: "adm", issue: "uuid", sender: "creator" });
@@ -77,6 +82,38 @@ test("milestone notices identify the verified requester and deduplicate by stage
   assert.equal(await api.send(send), "4");
 });
 
+test("conclusion notices target the verified requester and deduplicate by cycle and summary", async () => {
+  using db = new DatabaseSync(":memory:");
+  const issue = {
+    id: "uuid",
+    workspace: "adm",
+    label: "ADM-282",
+    title: "指标前端聚合计算方式确认",
+    url: "https://example.test/fleet/adm/issues/ADM-282",
+    cycle: 0,
+  };
+  rememberObservedRequester(db, { workspace: issue.workspace, issue: issue.id, sender: "creator" });
+  rememberDeclaredRequester(db, issue.workspace, issue.id, "requester");
+  const notice = conclusionNotification(db, issue, "4 个指标均由后端直接求和聚合");
+  assert.equal(notice.sender, "requester");
+  assert.match(notice.text, /Issue ADM-282 · 已有排查\/确认结论/);
+  assert.match(notice.text, /Issue 标题：指标前端聚合计算方式确认/);
+  assert.match(notice.text, /结论摘要：4 个指标均由后端直接求和聚合/);
+  assert.ok(notice.text.includes(issue.url));
+  let sends = 0;
+  const send = async () => String(++sends);
+  assert.equal(await notice.send(send), "1");
+  assert.equal(await conclusionNotification(db, issue, "4 个指标均由后端直接求和聚合").send(send), "1");
+  assert.equal(
+    await conclusionNotification(db, { ...issue, cycle: 1 }, "4 个指标均由后端直接求和聚合").send(send),
+    "2",
+  );
+  const longNotice = conclusionNotification(db, issue, "一".repeat(150));
+  assert.match(longNotice.text, /详细结论较长，请查看原 Issue 评论/);
+  const emptyNotice = conclusionNotification(db, issue, "");
+  assert.match(emptyNotice.text, /详细结论请查看原 Issue 评论/);
+});
+
 test("a direct Octo Issue uses its verified creator without masquerading as a Bot submission", async () => {
   using intake = new DatabaseSync(":memory:");
   using hub = new DatabaseSync(":memory:");
@@ -98,6 +135,7 @@ test("a direct Octo Issue uses its verified creator without masquerading as a Bo
   assert.equal(notice?.sender, record.sender);
 });
 import { requesterCard, requesterMention } from "../plugins/octo/requester-delivery.ts";
+import { computeStageProgress, issueProgress } from "../kernel/issue-progress.ts";
 import { readTestDeliveryProfile } from "../plugins/octo/test-delivery-profile.ts";
 import { fileURLToPath } from "node:url";
 
@@ -296,6 +334,7 @@ test("requester sees an aggregate state without Hub internals and confirms a pri
     label: "ADM-12",
     state: "等待负责人确认",
     publicState: "排队中",
+    progress: { kind: "dev", kindLabel: "开发", step: 3, total: 9, percent: 33, bar: "███░░░░░░░" },
     receivedAt: undefined,
     url: undefined,
   });
@@ -326,6 +365,64 @@ test("a notification is claimed before delivery and repeated sends do not post a
   assert.equal(calls, 1);
 });
 
+test("adaptive stage progress distinguishes dev vs investigation and renders colored progress bar in requester cards", () => {
+  const dev = computeStageProgress({ status: "plan_review", isInvestigation: false, accepted: true });
+  assert.deepEqual(dev, {
+    kind: "dev",
+    kindLabel: "开发",
+    step: 3,
+    total: 9,
+    percent: 33,
+    bar: "███░░░░░░░",
+  });
+
+  const investigation = computeStageProgress({
+    status: "waiting",
+    isInvestigation: true,
+    waiting: true,
+    accepted: true,
+  });
+  assert.deepEqual(investigation, {
+    kind: "investigation",
+    kindLabel: "排查",
+    step: 3,
+    total: 4,
+    percent: 75,
+    bar: "████████░░",
+  });
+
+  const card = requesterCard("ADM-288：待确认方案\n进度：███░░░░░░░ 33%（3/9 · 开发）\n已受理");
+  const progressBlock = card.card.body[1] as { inlines: { text: string; color?: string; isSubtle?: boolean }[] };
+  assert.equal(progressBlock.inlines[0].text, "进度：");
+  assert.equal(progressBlock.inlines[1].text, "███");
+  assert.equal(progressBlock.inlines[1].color, "accent");
+  assert.equal(progressBlock.inlines[2].text, "░░░░░░░");
+  assert.equal(progressBlock.inlines[2].isSubtle, true);
+  assert.match(progressBlock.inlines[3].text, /33%（3\/9 · 开发）/);
+
+  const doneCard = requesterCard("ADM-288：已结案\n进度：██████████ 100%（4/4 · 排查）");
+  const doneBlock = doneCard.card.body[1] as { inlines: { text: string; color?: string }[] };
+  assert.equal(doneBlock.inlines[1].color, "good");
+
+  // Investigation cycle hits 100% upon conclusion confirmation and resets when a new comment arrives.
+  using hub = new DatabaseSync(":memory:");
+  hub.exec(`CREATE TABLE projections (collection TEXT, data TEXT);
+    INSERT INTO projections VALUES ('events','{"id":1,"source":"octo-issue","type":"task.adm.created","subject":"loop:adm:t1","summary":"ADM-288 [ADM] 是否影响基础数据","detail":"","received_at":"2026-12-02T01:00:00Z"}');
+    INSERT INTO projections VALUES ('runs','{"id":1,"rule":"ADM 任务","lane":"loop:adm:t1","state":"done"}');
+    INSERT INTO projections VALUES ('cards','{"id":1,"rule":"ADM 任务","lane":"loop:adm:t1","kind":"ask","state":"done","choice":0,"decided_at":"2026-12-02T01:10:00Z"}')`);
+  const read = <T>(sql: string, params: unknown[] = []) => hub.prepare(sql).all(...(params as never[])) as T[];
+  const afterConfirm = issueProgress(read, "loop:adm:t1", "ADM 任务", true);
+  assert.equal(afterConfirm.progress?.percent, 100);
+  assert.equal(afterConfirm.displayLabel, "已回复结论");
+
+  hub.exec(`INSERT INTO projections VALUES ('events','{"id":2,"source":"octo-issue","type":"task.adm.comment","subject":"loop:adm:t1","summary":"ADM-288 补充排查","detail":"","received_at":"2026-12-02T02:00:00Z"}');
+    INSERT INTO projections VALUES ('runs','{"id":2,"rule":"ADM 任务","lane":"loop:adm:t1","state":"queued"}')`);
+  const afterComment = issueProgress(read, "loop:adm:t1", "ADM 任务", true);
+  assert.equal(afterComment.progress?.step, 1);
+  assert.equal(afterComment.progress?.percent, 25);
+  assert.equal(afterComment.displayLabel, "已受理");
+});
+
 test("my issues shows the original assignee and separates requests outside Hub tracking", () => {
   using intake = new DatabaseSync(":memory:");
   using hub = new DatabaseSync(":memory:");
@@ -336,4 +433,161 @@ test("my issues shows the original assignee and separates requests outside Hub t
     { label: "ADM-20", state: "暂无 Hub 进度（提交时指派给其他人）", assignee: "王小明" },
   ]);
   assert.equal(requesterProgress(intake, hub, "adm", "person-1", "ADM-20")?.label, "ADM-20");
+});
+
+test("subsequent test and conclusion notices show round number and fix summary while keeping round 1 clean", async () => {
+  using db = new DatabaseSync(":memory:");
+  const base = {
+    id: "uuid-multi",
+    workspace: "adm",
+    label: "ADM-292",
+    title: "新媒体支持",
+    url: "https://example.test/fleet/adm/issues/ADM-292",
+  };
+  rememberObservedRequester(db, { workspace: base.workspace, issue: base.id, sender: "creator" });
+  const route = { intakeChannel: "intake", requesterChannel: "notify" };
+  let seq = 0;
+  const send = async () => String(++seq);
+
+  // Round 1 test notice stays concise even if changeSummary is passed.
+  const test1 = milestoneNotification(
+    db,
+    { ...base, cycle: 0, version: "run-1", changeSummary: "初版开发完成" },
+    "test",
+    route,
+    "https://test.example.test/",
+  );
+  assert.match(test1.text, /^Issue ADM-292 · 可以开始测试\n/);
+  assert.doesNotMatch(test1.text, /本轮修复\/解决/);
+  assert.equal(await test1.send(send), "1");
+
+  // Retrying round 1 does not bump round number.
+  const test1Retry = milestoneNotification(
+    db,
+    { ...base, cycle: 0, version: "run-1", changeSummary: "初版开发完成" },
+    "test",
+    route,
+    "https://test.example.test/",
+  );
+  assert.match(test1Retry.text, /^Issue ADM-292 · 可以开始测试\n/);
+  assert.equal(await test1Retry.send(send), "1");
+
+  // Round 2 test notice shows round number and this round's fix summary.
+  const test2 = milestoneNotification(
+    db,
+    { ...base, cycle: 12, version: "run-2", changeSummary: "修复导出监测代码时\n新媒体别名未命中导致空值的问题" },
+    "test",
+    route,
+    "https://test.example.test/",
+  );
+  assert.match(test2.text, /^Issue ADM-292 · 第 2 轮可测（问题已修复）\n/);
+  assert.match(test2.text, /本轮修复\/解决：修复导出监测代码时 新媒体别名未命中导致空值的问题/);
+  assert.match(test2.text, /请按最新反馈复测/);
+  assert.equal(await test2.send(send), "2");
+
+  // Round 3 clips long fix summary cleanly.
+  const test3 = milestoneNotification(
+    db,
+    { ...base, cycle: 15, version: "run-3", changeSummary: "修".repeat(140) },
+    "test",
+    route,
+    "https://test.example.test/",
+  );
+  assert.match(test3.text, /^Issue ADM-292 · 第 3 轮可测（问题已修复）\n/);
+  assert.match(test3.text, /本轮修复\/解决：修{100}…（详情见原 Issue 评论）/);
+  assert.equal(await test3.send(send), "3");
+
+  // Multi-project split issues count rounds independently per project.
+  rememberObservedRequester(db, { workspace: base.workspace, issue: "uuid-split", sender: "creator" });
+  const web1 = milestoneNotification(
+    db,
+    { ...base, id: "uuid-split", cycle: 0, version: "run-10", project: "ADM 任务", changeSummary: "网页端初版" },
+    "test",
+    route,
+  );
+  assert.match(web1.text, /^Issue ADM-292 · ADM 任务 · 可以开始测试\n/);
+  assert.equal(await web1.send(send), "4");
+  const api1 = milestoneNotification(
+    db,
+    { ...base, id: "uuid-split", cycle: 0, version: "run-11", project: "monitor-api 任务", changeSummary: "接口初版" },
+    "test",
+    route,
+  );
+  assert.match(api1.text, /^Issue ADM-292 · monitor-api 任务 · 可以开始测试\n/);
+  assert.doesNotMatch(api1.text, /本轮修复\/解决/);
+  assert.equal(await api1.send(send), "5");
+  const api2 = milestoneNotification(
+    db,
+    {
+      ...base,
+      id: "uuid-split",
+      cycle: 20,
+      version: "run-12",
+      project: "monitor-api 任务",
+      changeSummary: "补齐新媒体导出字段",
+    },
+    "test",
+    route,
+  );
+  assert.match(api2.text, /^Issue ADM-292 · monitor-api 任务 · 第 2 轮可测（问题已修复）\n/);
+  assert.match(api2.text, /本轮修复\/解决：补齐新媒体导出字段/);
+  assert.equal(await api2.send(send), "6");
+
+  // Investigation / follow-up conclusion notices distinguish round 1 vs round 2+.
+  const conc1 = conclusionNotification(db, { ...base, cycle: 0 }, "首轮确认逻辑按后端求和");
+  assert.match(conc1.text, /^Issue ADM-292 · 已有排查\/确认结论\n/);
+  assert.match(conc1.text, /结论摘要：首轮确认逻辑按后端求和/);
+  assert.equal(await conc1.send(send), "7");
+
+  const conc2 = conclusionNotification(db, { ...base, cycle: 30 }, "补充核实历史数据口径一致");
+  assert.match(conc2.text, /^Issue ADM-292 · 第 2 轮追问已有结论\n/);
+  assert.match(conc2.text, /本轮解决\/答复：补充核实历史数据口径一致/);
+  assert.equal(await conc2.send(send), "8");
+
+  // Another notice in the SAME cycle does not bump the round number.
+  const conc2SameCycle = conclusionNotification(db, { ...base, cycle: 30 }, "同一轮补发一条说明");
+  assert.match(conc2SameCycle.text, /^Issue ADM-292 · 第 2 轮追问已有结论\n/);
+  assert.equal(await conc2SameCycle.send(send), "9");
+
+  // Development-issue pure comment replies use reply wording instead of investigation conclusion wording.
+  rememberObservedRequester(db, { workspace: base.workspace, issue: "uuid-dev-reply", sender: "creator" });
+  const devReply1 = conclusionNotification(
+    db,
+    { ...base, id: "uuid-dev-reply", cycle: 10, project: "ADM 任务", kind: "reply" },
+    "已补充测试环境地址和验收要点",
+  );
+  assert.match(devReply1.text, /^Issue ADM-292 · ADM 任务 · 已有新回复\n/);
+  assert.match(devReply1.text, /回复摘要：已补充测试环境地址和验收要点/);
+  assert.equal(await devReply1.send(send), "10");
+
+  // Sibling execution line detects an already-sent reply in the same cycle.
+  assert.deepEqual(findCycleConclusionNotice(db, "uuid-dev-reply", 10, "monitor-api 任务"), {
+    project: "ADM 任务",
+    ref: "10",
+  });
+  assert.equal(findCycleConclusionNotice(db, "uuid-dev-reply", 10, "ADM 任务"), undefined);
+
+  const devReply2 = conclusionNotification(
+    db,
+    { ...base, id: "uuid-dev-reply", cycle: 20, project: "ADM 任务", kind: "reply" },
+    "补充说明导出字段默认值",
+  );
+  assert.match(devReply2.text, /^Issue ADM-292 · ADM 任务 · 第 2 轮回复\n/);
+  assert.match(devReply2.text, /本轮回复：补充说明导出字段默认值/);
+  assert.equal(await devReply2.send(send), "11");
+
+  // Explicit requester UID overrides the stored creator/declared requester for this notification.
+  const overriddenConclusion = conclusionNotification(
+    db,
+    { ...base, cycle: 31, requester: "explicit-requester" },
+    "已提供测试环境地址",
+  );
+  assert.equal(overriddenConclusion.sender, "explicit-requester");
+  const overriddenMilestone = milestoneNotification(
+    db,
+    { ...base, cycle: 31, version: "run-4", requester: "explicit-requester" },
+    "test",
+    route,
+  );
+  assert.equal(overriddenMilestone.sender, "explicit-requester");
 });

@@ -7,9 +7,135 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { intake } from "../plugins/octo/intake.ts";
 import { handleGatewayIntake } from "../plugins/octo/intake-gateway.ts";
-import { interpretIssueMessage, issueCommand } from "../plugins/octo/issue-language.ts";
+import {
+  classifyIssueMessage,
+  interpretIssueMessage,
+  issueCommand,
+  quotedIssueCommand,
+  resolveIssueModelReply,
+} from "../plugins/octo/issue-language.ts";
+
+test("a reply to the bot's Issue reminder can attach a scope clarification without a model", () => {
+  const quote = { from_uid: "bot", channel_id: "group", payload: { content: "@吴济 Issue ADM-271 · 待补充资料" } };
+  const reply = "查询代码逻辑即可，暂不需要提供其他信息";
+  const investigation = { ...quote, payload: { content: "@吴济 ADM-271 | 代码排查结论" } };
+  assert.equal(quotedIssueCommand("查下哪个表", investigation, "bot", "group"), undefined);
+  assert.equal(quotedIssueCommand("补充：已复核", investigation, "bot", "group"), "/补充内容 ADM-271 已复核");
+  assert.equal(
+    quotedIssueCommand("补充：已复核", { ...quote, payload: { content: "ADM-271 与 ADM-272" } }, "bot", "group"),
+    undefined,
+  );
+  assert.equal(quotedIssueCommand(reply, quote, "bot", "group"), `/补充内容 ADM-271 ${reply}`);
+  assert.equal(quotedIssueCommand(reply, { ...quote, from_uid: "someone" }, "bot", "group"), undefined);
+  assert.equal(quotedIssueCommand(reply, quote, "bot", "other"), undefined);
+  assert.equal(quotedIssueCommand("只查 ADM-272 代码逻辑即可", quote, "bot", "group"), undefined);
+  assert.equal(quotedIssueCommand("能只查代码逻辑吗？", quote, "bot", "group"), undefined);
+  assert.equal(quotedIssueCommand("确认上线", quote, "bot", "group"), undefined);
+});
+
+test("chat history resolves read-only follow-ups without supplying a write target", async () => {
+  const history = "用户问 PlanningTool 的 Heavy Up 导出，并提到 ADM-268。历史上下文唯一标记";
+  assert.deepEqual(
+    interpretIssueMessage(
+      { action: "project", project: "PlanningTool", terms: ["Heavy Up", "MZ"] },
+      "那 MZ 呢？",
+      history,
+    ),
+    { lookup: "project", target: "PlanningTool", terms: ["Heavy Up", "MZ"] },
+  );
+  assert.equal(interpretIssueMessage({ action: "progress", issue: "ADM-268" }, "进度呢？", history), "/查进度 ADM-268");
+  assert.equal(
+    interpretIssueMessage({ action: "progress", issue: "ADM-268" }, "ADM-269 的进度呢？", history),
+    undefined,
+  );
+  assert.equal(
+    interpretIssueMessage({ action: "comment", issue: "ADM-268", content: "兼容旧版" }, "把这条也补进去", history),
+    undefined,
+  );
+
+  const prompts: string[] = [];
+  const answer = await classifyIssueMessage("王小明现在忙吗？", "/tmp/fixture", history, async (prompt) => {
+    prompts.push(prompt);
+    return JSON.stringify(
+      prompts.length === 1
+        ? { action: "intake", assignee: "王小明", content: "历史消息里的需求" }
+        : { action: "clarify", content: "请说明要查哪条任务。" },
+    );
+  });
+  assert.deepEqual(answer, { reply: "请说明要查哪条任务。" });
+  assert.match(prompts[0], /历史上下文唯一标记/);
+  assert.doesNotMatch(prompts[1], /历史上下文唯一标记/);
+});
+
+test("unresolved requests tell the member what information to provide", () => {
+  const reply = (value: unknown, message: string) => {
+    const result = resolveIssueModelReply(value, message);
+    assert.ok(typeof result === "object" && "reply" in result);
+    return result.reply;
+  };
+  assert.match(reply({ action: "project", project: null, terms: [] }, "看下那个导出逻辑"), /项目名或 Issue 编号/);
+  assert.match(reply({ action: "progress" }, "现在进度怎么样"), /Issue 编号/);
+  assert.match(reply({ action: "intake", content: "新增一列" }, "帮我提个需求新增一列"), /指派/);
+  assert.match(reply({ action: "none" }, "谁加的这个导出字段"), /项目名或 Issue 编号/);
+  assert.equal(
+    reply({ action: "clarify", content: "这段导出逻辑属于哪个项目？" }, "谁加的导出逻辑"),
+    "这段导出逻辑属于哪个项目？",
+  );
+});
+
+test("a named Issue requirements question goes through Hub even if the model proposes a free-form reply", () => {
+  const message = "梳理一下 ADM-272 的需求逻辑";
+  const details = { lookup: "details", target: "ADM-272", terms: [] };
+  assert.deepEqual(resolveIssueModelReply({ action: "answer", content: "未经核实的需求内容" }, message), details);
+  assert.deepEqual(
+    resolveIssueModelReply({ action: "project", project: "PlanningTool" }, `PlanningTool 里${message}`),
+    details,
+  );
+  assert.deepEqual(
+    resolveIssueModelReply({ action: "answer", content: "一段猜测" }, "这条需求的背景呢？", message),
+    details,
+  );
+  assert.equal(
+    resolveIssueModelReply(
+      { action: "comment", issue: "ADM-272", content: "补充需求范围" },
+      "给 ADM-272 补评论，补充需求范围",
+    ),
+    "/补充内容 ADM-272 补充需求范围",
+  );
+});
+
+test("an Issue code follow-up keeps the Issue and accepts two project selections", () => {
+  const history = "[user]: ADM-269 里 ADM 和 TVM 新增的标识叫什么？\n[assistant]: 快手数据特殊处理";
+  const question = "看下需求代码，具体的字段名是什么。";
+  assert.deepEqual(resolveIssueModelReply({ action: "project", project: null, terms: ["字段名"] }, question, history), {
+    lookup: "implementation",
+    target: "ADM-269",
+    terms: ["字段名"],
+  });
+  for (const [selection, projects] of [
+    ["admonitor web和tvmonitor web", ["admonitor web", "tvmonitor web"]],
+    ["ADM / TVM", ["ADM", "TVM"]],
+    ["ADM", ["ADM"]],
+  ] as const) {
+    assert.deepEqual(
+      resolveIssueModelReply({ action: "project", project: selection }, selection, `${history}\n[user]: ${question}`),
+      { lookup: "implementation", target: "ADM-269", terms: [], projects },
+    );
+  }
+  assert.deepEqual(
+    resolveIssueModelReply({ action: "project", projects: ["ADM", "TVM"] }, "查 ADM 和 TVM 基线的权限字段", history),
+    { lookup: "project", target: "", terms: [], projects: ["ADM", "TVM"] },
+  );
+});
 
 test("natural Issue requests can submit directly and old confirmations still work", () => {
+  assert.deepEqual(
+    interpretIssueMessage(
+      { action: "project", project: null, terms: ["Heavy Up", "BO"] },
+      "看下 Heavy Up 导出从 BO 开始，这个逻辑谁加的",
+    ),
+    { lookup: "project", target: "", terms: ["Heavy Up", "BO"] },
+  );
   assert.equal(
     issueCommand("帮我提个需求，指派给黄春波。Planningtool 要加一列。"),
     "/直接提需求 指派给 黄春波\nPlanningtool 要加一列。",
@@ -34,6 +160,22 @@ test("natural Issue requests can submit directly and old confirmations still wor
   assert.equal(interpretIssueMessage({ action: "collect", issue: "ADM-269" }, "请采集 ADM-269"), "/采集 ADM-269");
   assert.equal(interpretIssueMessage({ action: "collect", issue: "ADM-269" }, "看看 ADM-269"), undefined);
   assert.equal(interpretIssueMessage({ action: "shell", command: "touch example" }, "请执行本机命令"), undefined);
+  assert.deepEqual(interpretIssueMessage({ action: "implementation", issue: "ADM-269" }, "ADM-269 是怎么实现的"), {
+    lookup: "implementation",
+    target: "ADM-269",
+    terms: [],
+  });
+  assert.equal(
+    interpretIssueMessage({ action: "implementation", issue: "ADM-270" }, "ADM-269 是怎么实现的"),
+    undefined,
+  );
+  assert.deepEqual(
+    interpretIssueMessage(
+      { action: "project", project: "M+", terms: ["快手", "/private/tmp"] },
+      "M+ 任务中快手数据怎么处理？",
+    ),
+    { lookup: "project", target: "M+", terms: ["快手"] },
+  );
   assert.equal(
     issueCommand("ADM-269所属 前端web端，后端计算不涉及当前需求"),
     "/补充内容 ADM-269 所属 前端web端，后端计算不涉及当前需求",

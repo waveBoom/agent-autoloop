@@ -141,6 +141,7 @@ export async function collectOcto(prior: OctoState | undefined, input: Input) {
     )
       continue;
     const saved = tracked.branches ?? (tracked.route ? [tracked] : undefined);
+    const labels = task.labels ?? (!saved && !input.selectedRule ? await input.readLabels?.(id) : undefined) ?? [];
     const explicit = input.selectedRule;
     const requested = explicit ?? (Object.hasOwn(routes, id) ? routes[id] : undefined);
     const requestedRules =
@@ -153,7 +154,7 @@ export async function collectOcto(prior: OctoState | undefined, input: Input) {
       ? saved.map(({ route }) => route!.rule)
       : requested !== undefined
         ? requestedRules
-        : declaredIssueRoutes(rules, task.description, task.labels ?? (await input.readLabels?.(id)) ?? [], task.title);
+        : declaredIssueRoutes(rules, task.description, labels, task.title);
     if (explicit && requestedRules.length !== 1) throw new Error("指定规则不存在或匹配到多条规则");
     if (!candidates.length || (requested !== undefined && !saved && candidates.length !== 1)) {
       pending.push({ task: id, candidates, reason: "需要确认规则归属" });
@@ -242,7 +243,12 @@ export async function collectOcto(prior: OctoState | undefined, input: Input) {
           ...details,
           id: `${eventPrefix(route, progress)}:created`,
           type: types.created,
-          detail: clip(task.description, 4000),
+          detail: clip(
+            labels.some((label) => label.toLowerCase() === "type/investigate")
+              ? `任务类型：问题排查\n\n${task.description}`
+              : task.description,
+            4000,
+          ),
         }),
       );
       progress.created = true;

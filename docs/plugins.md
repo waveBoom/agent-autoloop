@@ -24,6 +24,8 @@ node --disable-warning=ExperimentalWarning --test --test-name-pattern='agent-aut
 
 ## Agent 插件
 
+第三方 Agent 的接口、可选能力、换绑与验收步骤见 [Agent 插件规约](agent-plugin-contract.md)。
+
 从 [hello-agent/agent.ts](../examples/plugins/hello-agent/agent.ts) 开始。它用 `echo` 代替模型，克隆到别处也能运行。
 
 | 导出对象的方法 | 作用 |
@@ -31,7 +33,12 @@ node --disable-warning=ExperimentalWarning --test --test-name-pattern='agent-aut
 | `command(turn)` | 返回命令参数数组；参数不作为 shell 代码执行 |
 | `read(stdout, code, stderr)` | 返回 `text`、`session`、`usage`、`sessionUsage`、`error`、`finished`、`started`；运行中 `code` 为 `null` |
 | `link(session)` | 可选，会话链接；支持会话的插件可只重写错误回执 |
+| `history(sessions)` | 可选，给新轮次交接用的用户和助手消息。缺省或返回空值时，使用 Hub 的事项资料 |
 | `check()` | 可选，能用返回 `null`，否则返回下一步怎么做 |
+| `planApproval` | 可选。插件已验证能约束审批前的只读权限和审批后的工作区权限时填 `true` |
+| `presentation` | 可选。声明执行器名称与看板能力 |
+
+`presentation` 的 `resume` 表示能按会话 ID 续接，`terminalCommand(session)` 返回供用户复制的命令，`sessionActivity(session)` 返回带角色、时间和正文的活动列表，`logDecoder()` 为一次读取创建解析器，将原生 stdout 行转成统一日志条目。`desktopHandoff` 表示桌面端能接手同一会话并交回，须同时实现 `link`。各能力独立，未实现的方法可省略，单个会话没有数据时可返回 `null`。看板点击未实现的能力时给出提示。日志没有结构化解析时显示保留的 stdout。
 
 `turn` 包含 `prompt`、`session`、`resume`、`cwd`、`access`、`model`、`effort`、`command`、`contextFile`、`folder`。`contextFile` 是资料文件，受限 CLI 需要允许读取 `folder`。`read` 要能处理未写完的输出；CLI 真正完成后才返回 `text`。`read` 抛错或什么也不返回时，还在跑的接着跑，结束后这一轮算没跑成，留在原会话重派。
 
@@ -48,6 +55,10 @@ node --disable-warning=ExperimentalWarning --test --test-name-pattern='agent-aut
 ```
 
 只需要打印最后一条消息时，用内置 `command` 加参数数组即可，不必写插件。
+
+Antigravity 使用 `"use": "antigravity"`，支持 `read`、`edit`、`full` 三档权限和 `"planApproval": true`。插件从 `agy` 的流式输出读取会话、回执和运行日志，按会话 ID 续接并支持查看本机 CLI 会话活动。`read` 保持只读沙箱并禁用斜杠命令；`edit` 和 `full` 放开技能与 MCP 执行。桌面接手和历史提取能力暂未声明。
+
+Claude Code 使用 `"use": "claude"`，支持 `read`、`edit`、`full` 三档权限和 `"planApproval": true`。插件通过 `claude -p --output-format stream-json --verbose` 读取会话、回执和结构化运行日志，按会话 ID 续接并支持从本机 `~/.claude/projects/` 查看 CLI 会话活动。`read` 使用 `plan` 模式、`--permission-prompts none`、禁用斜杠命令以及显式禁用 `Edit`、`Write`、`NotebookEdit`、`Bash` 工具，且只挂载本轮资料目录；`edit` 和 `full` 附带获批工作区目录（`writableRoots`）。桌面接手和历史提取能力暂未声明。
 
 Job 的 `rule` 可选包含 `repositories`，结构为 `{别名: {path, baseBranch}}`。Worker 会把它写入 `turn.prompt`，不改变 `turn.cwd` 或 `turn.access`；现有插件不需要新增方法或参数。它仅是可信规则声明，不自动授权访问仓库或创建工作区。省略时沿用旧行为，详见[协议](protocol.md#规则的仓库声明)。
 
@@ -105,6 +116,8 @@ Claude 委托 Codex 的完整规则、Skill 和参数调用脚本见[浏览器�
 默认发送文字通知，审批用消息中的本机命令完成。直接从源码运行时，可设置 `answerCommand` 为 `node /绝对路径/bin/agent-autoloop.ts answer`。
 
 要在 Octo 里审批开发方案，在本机通道配置里增加 `"approver": "本人 Octo UID"`，并在 `rules.json` 的同名通道中设置 `"planApprovals": true, "answerers": ["同一个 Octo UID"]`。重新启动 Hub 后，通道为新的开发方案发原生按钮卡，并用该 Bot 拉取点击。为这个 Bot 只保留一个卡片事件消费者。Hub 记录决定后，通道更新原生卡的状态并移除按钮和输入框。
+
+Octo 原生卡的首屏显示事项、任务线、待决定的内容和简短选项。输入框旁的「发指令」接续原事项，方案和提测由各自的确认按钮提交。需要填写退回原因时，在同一个输入框填写后点「退回」。发卡轮次、触发事件、原 Issue 和备用回复命令放在「详情」。客户端无法打开卡片操作时，可用 `/回复卡 <Issue 编号>` 查待处理卡片和回复方式。
 
 通道和中台共用一个 Node 进程，外部调用应异步等待。内置飞书通道的用户查询、发送和更新均异步调用 CLI，发送期间中台仍能接收事件和心跳。
 

@@ -3,9 +3,37 @@ import { execFileSync } from "node:child_process";
 import { existsSync, readdirSync } from "node:fs";
 import { homedir } from "node:os";
 import path from "node:path";
-import { findProgram, tail, type Adapter } from "../../worker/agents.ts";
+import { findProgram, tail, type Adapter, type AgentLogEntry } from "../../worker/agents.ts";
+import { claudeSessionId, formatClaudeTool, readClaudeSessionActivity } from "./session-activity.ts";
 
 const PERMISSIONS = { read: "plan", edit: "acceptEdits", full: "bypassPermissions" };
+// A worktree moves the conversation away from where a later --resume looks for it.
+const WORKTREE_TOOLS = ["EnterWorktree", "ExitWorktree"];
+// In read mode (plan approval phase 1), explicitly disallow mutating and shell tools.
+const READ_DISALLOWED_TOOLS = [...WORKTREE_TOOLS, "Edit", "Write", "NotebookEdit", "Bash"];
+
+function addDirArgs(turn: Parameters<Adapter["command"]>[0]) {
+  const dirs =
+    turn.access === "read"
+      ? [turn.folder].filter(Boolean)
+      : [...new Set([turn.folder, ...(turn.writableRoots ?? [])].filter(Boolean))];
+  return dirs.flatMap((dir) => ["--add-dir", dir]);
+}
+
+function toolResultText(content: unknown): string {
+  if (typeof content === "string") return content;
+  if (!Array.isArray(content)) return "";
+  return content
+    .map((part) => {
+      if (typeof part === "string") return part;
+      if (part && typeof part === "object" && typeof (part as { text?: unknown }).text === "string") {
+        return (part as { text: string }).text;
+      }
+      return "";
+    })
+    .filter(Boolean)
+    .join("\n");
+}
 
 /** The newest Claude Code the desktop app ships, for those without a separate install. */
 export function inTheApp() {
@@ -24,6 +52,96 @@ export function inTheApp() {
 }
 
 export default {
+  planApproval: true,
+  presentation: {
+    name: "Claude Code",
+    icon: new URL("./icon.png", import.meta.url),
+    resume: true,
+    sessionActivity: readClaudeSessionActivity,
+    terminalCommand: (session) => (claudeSessionId.test(session) ? `claude --resume ${session}` : null),
+    logDecoder() {
+      const commands = new Map<string, Extract<AgentLogEntry, { kind: "command" }>>();
+      return (line, files) => {
+        let raw: any;
+        try {
+          raw = JSON.parse(line);
+        } catch {
+          return undefined;
+        }
+        const events = Array.isArray(raw) ? raw : [raw];
+        let last: AgentLogEntry | undefined;
+        for (const event of events) {
+          if (!event || typeof event !== "object") continue;
+          if (event.type === "system" && event.subtype === "init") {
+            last = { kind: "status", text: "Claude Code 开始执行" };
+            continue;
+          }
+          if (event.type === "result") {
+            if (event.is_error || event.subtype !== "success") {
+              const message =
+                String(event.result ?? "").split("\n")[0] ||
+                event.errors?.[0] ||
+                event.subtype ||
+                "Claude Code 报告执行错误，详情见轮次结果";
+              last = { kind: "error", text: message };
+            } else {
+              last = { kind: "status", text: "Claude Code 执行完成" };
+            }
+            continue;
+          }
+          if (event.type === "user") {
+            const blocks = Array.isArray(event.message?.content) ? event.message.content : [];
+            for (const block of blocks) {
+              if (block?.type !== "tool_result" || typeof block.tool_use_id !== "string") continue;
+              const entry = commands.get(block.tool_use_id);
+              if (!entry) continue;
+              const output = toolResultText(block.content);
+              entry.running = false;
+              entry.failed = Boolean(block.is_error);
+              if (output) {
+                entry.output = output.slice(0, 16000);
+                entry.outputClipped = output.length > entry.output.length;
+              }
+            }
+            continue;
+          }
+          if (event.type !== "assistant") continue;
+          const blocks = Array.isArray(event.message?.content) ? event.message.content : [];
+          for (const block of blocks) {
+            if (!block || typeof block !== "object") continue;
+            if (block.type === "text" && typeof block.text === "string" && block.text.trim()) {
+              last = { kind: "message", text: block.text.slice(0, 16000) };
+              continue;
+            }
+            if (block.type !== "tool_use" || typeof block.name !== "string") continue;
+            const input = block.input as Record<string, unknown> | undefined;
+            if (block.name === "Bash") {
+              const id = typeof block.id === "string" ? block.id : undefined;
+              const entry: Extract<AgentLogEntry, { kind: "command" }> = {
+                kind: "command",
+                ...(id && { id }),
+                command: typeof input?.command === "string" ? input.command : undefined,
+                running: true,
+                failed: false,
+                exitCode: null,
+              };
+              if (id) commands.set(id, entry);
+              last = entry;
+              continue;
+            }
+            const formatted = formatClaudeTool(block.name, input);
+            if (formatted.filePath && formatted.change) {
+              if (!files.has(formatted.filePath)) files.set(formatted.filePath, new Set());
+              files.get(formatted.filePath)!.add(formatted.change);
+            }
+            const kind = formatted.kind === "command" ? "tool" : formatted.kind;
+            last = { kind, text: formatted.text };
+          }
+        }
+        return last;
+      };
+    },
+  },
   command: (turn) => [
     findProgram("claude", inTheApp),
     "-p",
@@ -37,10 +155,9 @@ export default {
     ...(turn.effort ? ["--effort", turn.effort] : []),
     "--permission-mode",
     PERMISSIONS[turn.access],
-    "--add-dir",
-    turn.folder,
-    // A worktree moves the conversation away from where a later --resume looks for it.
-    "--disallowedTools=EnterWorktree,ExitWorktree",
+    ...(turn.access === "read" ? ["--permission-prompts", "none", "--disable-slash-commands"] : []),
+    ...addDirArgs(turn),
+    `--disallowedTools=${(turn.access === "read" ? READ_DISALLOWED_TOOLS : WORKTREE_TOOLS).join(",")}`,
   ],
   read(stdout, code, stderr) {
     const messages = stdout.split("\n").flatMap((line) => {
@@ -53,9 +170,16 @@ export default {
     });
     const result = messages.findLast((message) => message?.type === "result");
     const session = messages.findLast((message) => message?.session_id)?.session_id;
+    const model =
+      messages
+        .findLast((message) => typeof message?.message?.model === "string" && message.message.model.trim())
+        ?.message?.model?.trim() ??
+      (result?.modelUsage && typeof result.modelUsage === "object"
+        ? Object.keys(result.modelUsage).find((name) => name.trim())
+        : undefined);
     const started =
       result?.num_turns > 0 || messages.some((message) => message?.type === "assistant" || message?.subtype === "init");
-    const known = { ...(session && { session }), ...(started && { started }) };
+    const known = { ...(session && { session }), ...(model && { model }), ...(started && { started }) };
     // Each turn ends in a result, and a background task brings it back for another when it ends. Only one that's left
     // nothing to come back for is its answer, unless it has exited by itself: then it was its last word.
     const later = messages.slice(messages.lastIndexOf(result) + 1);
