@@ -1,16 +1,10 @@
 name: nightly
 on:
-  schedule:
-    - cron: "23 18 * * *"
   workflow_dispatch:
     inputs:
       commit:
         description: 要检查的提交，不填就是这个分支最新的
         required: false
-  pull_request:
-    paths:
-      - .github/workflows/nightly.yml
-      - sim/**
 
 permissions:
   contents: read
