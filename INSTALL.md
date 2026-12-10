@@ -1,5 +1,7 @@
 # 安装说明（写给 Agent）
 
+> **本 Fork（`waveBoom/agent-autoloop` · `custom` 分支）一键部署**：如果用户把本仓库或 `waveBoom/autoloop-dashboard` 交给你在 Mac 上直接部署，请克隆 `git@github.com:waveBoom/autoloop-dashboard.git` 到 `~/autoloop-dashboard` 并执行 `sh ~/autoloop-dashboard/setup.sh`——它会自动拉取本仓库 `custom` 分支、完成 `install.sh` 安装、编译菜单栏应用并给出看板启动方式；完成后启动 `node ~/autoloop-dashboard/server.mjs` 即可在 `http://127.0.0.1:3351` 与 `/usage` 使用全部功能。
+
 用户请你装好 Agent 自动化中台。先安装，再走一遍提问和继续处理；能自己做的直接做。
 
 ## 安装
